@@ -29,23 +29,36 @@ CLIENT_READY = "body.o_web_client nav.o_main_navbar"
 CLIENT_OR_LOGIN_ERROR = f"{CLIENT_READY}, {LOGIN_ERROR}"
 
 APPS_MENU_TOGGLE = "nav.o_main_navbar .o_navbar_apps_menu button"
-USER_MENU_TOGGLE = "nav.o_main_navbar .o_user_menu button.dropdown-toggle"
+# Odoo 20 makes the toggle itself the .o_user_menu element, where 16 and 19 wrap it.
+USER_MENU_TOGGLE = "nav.o_main_navbar :is(.o_user_menu button.dropdown-toggle, button.o_user_menu.dropdown-toggle)"
 # Odoo 19 renders dropdown entries in a popover outside their menu: no ancestor.
 LOGOUT_ENTRY = '.dropdown-item[data-menu="logout"]'
 
 ACTION = ".o_action_manager > .o_action"
+# A page of its own is no .o_action: Discuss, where a login lands (measured on Odoo 16, 19 and 20). While a view
+# loads, the client may show an empty control panel alone, which is neither.
+SHOWN = ".o_action_manager > :not(.o_control_panel)"
 # Odoo 19 mounts a window action's controller before its renderer: the rows of
 # a list, the cards of a kanban or the sheet of a form come with the renderer.
 VIEW_CONTROLLER_CLASS = "o_view_controller"
-RENDERER = ":is(.o_renderer, .o_form_renderer)"
+# A dashboard is an .o_action too, but no view: its class says neither a controller nor a type.
+VIEW = f"{ACTION}.{VIEW_CONTROLLER_CLASS}"
+ACTIVITY_VIEW = f"{VIEW} .o_content > .o_activity_view"
+# A form of Odoo 16 has no class of its own there, only the one of its state (its settings, not even that one).
+# The pivot and the activity have none either (the button of the view switcher carries the class of the pivot too);
+# a pivot without data shows its help alone.
+RENDERER = (':is([class*="_renderer"], .o_form_editable, .o_form_readonly, .o_base_settings, div.o_pivot, '
+            ".o_activity_view, .o_view_nocontent)")
 LIST_ROWS = f"{ACTION} tbody tr.o_data_row"
 # Odoo 19 kanban ghosts carry the record class too.
 KANBAN_CARDS = f"{ACTION} .o_kanban_record:not(.o_kanban_ghost)"
+SAMPLE_DATA = f"{ACTION} .o_view_sample_data"
 PAGER_LIMIT = f"{ACTION} .o_pager_limit"
 # The view switcher of an action with several views marks the one shown.
 VIEW_SWITCH_ACTIVE = f"{ACTION} .o_switch_view.active"
 FACETS = f"{ACTION} .o_searchview .o_searchview_facet"
-FILTER_FACETS = f"{FACETS}:has(.fa-filter)"
+# Odoo 20 draws the filter icon from its own icon font (data-icon) instead of Font Awesome.
+FILTER_FACETS = f'{FACETS}:has(:is(.fa-filter, [data-icon="filter_alt"]))'
 # The current crumb is a .breadcrumb-item on Odoo 16 and outside the list on 19:
 # counting the previous ones plus one holds on both.
 PREVIOUS_CRUMBS = f"{ACTION} .o_control_panel .breadcrumb-item:not(.active)"
@@ -57,9 +70,17 @@ STATUSBAR_CURRENT = f'{ACTION} .o_statusbar_status button[data-value][aria-check
 
 # Form entry, observed on Odoo 16 and 19 (plans specs/saisie_contact_web_odoo16.md and _odoo19.md).
 NEW_RECORD_BUTTON = f"{ACTION} .o_control_panel :is(button.o_list_button_add, button.o-kanban-button-new)"
+# Odoo 20 turns the New button of some lists (quotations) into a menu: its first entry is the blank record, the
+# others start one from a template. The menu floats outside the view, like every dropdown since Odoo 19.
+NEW_RECORD_MENU = f"{NEW_RECORD_BUTTON}.dropdown-toggle"
+NEW_RECORD_MENU_FIRST_ENTRY = ".o-dropdown--menu .o-dropdown-item >> nth=0"
 # The element that carries the form's state: o_form_saved, o_form_dirty, or neither for a new record.
 FORM_STATE = f"{ACTION} :is(.o_form_editable, .o_form_readonly)"
 FORM_VIEW = f"{ACTION}.o_form_view"
+# The settings show a record that never has an id, and Odoo never saves them by itself: only the mark of a change counts.
+SETTINGS_FORM = f"{ACTION}.o-settings-form-view"
+# A menu open on the page, whichever it is: the applications, or a group of entries.
+ANY_OPEN_MENU = ".o-dropdown--menu"
 SAVE_BUTTON = f"{ACTION} .o_form_button_save"
 DISCARD_BUTTON = f"{ACTION} .o_form_button_cancel"
 INVALID_FIELDS = f"{ACTION} .o_field_invalid[name]"
@@ -73,7 +94,9 @@ AUTOCOMPLETE_ITEMS = "li.o-autocomplete--dropdown-item:not(.o_m2o_dropdown_optio
 READONLY_CLASS = "o_readonly_modifier"
 NEW_RECORD_SEGMENT = "new"
 # Lines of a one2many field (plan specs/devis_web_odoo16.md): the first add link adds a product line.
-LINE_ADD = ".o_field_x2many_list_row_add a"
+# The add controls are links up to Odoo 19 and buttons on Odoo 20, where a named button (the catalog) is no
+# add control.
+LINE_ADD = ".o_field_x2many_list_row_add :is(a, button.btn-link:not([name]))"
 EDITED_LINE = "tr.o_selected_row"
 SHOWN_LINES = "tr.o_data_row"
 # Sections and notes (plans specs/devis_web_odoo16.md and _odoo19.md, DV-6): a row carries o_is_<display_type>
@@ -83,11 +106,21 @@ LINE_DELETE = "td.o_list_record_remove button[name=delete]"
 # it opens outside the list, and its delete entry is told by its trash icon, never by its translated label.
 SECTION_MENU = "td.o_list_section_options button.dropdown-toggle"
 OPEN_MENU = ".o-overlay-container .o-dropdown--menu"
-SECTION_DELETE = f"{OPEN_MENU} .o-dropdown-item:has(i.fa-trash)"
+# Odoo 20 draws its icons from a font keyed by data-icon: the trash is "delete".
+SECTION_DELETE = f'{OPEN_MENU} .o-dropdown-item:has(:is(i.fa-trash, i[data-icon="delete"]))'
 # Odoo 19 has no name widget on a section or a note: its text is typed in the product cell, whose
 # widget (account's ProductLabelSectionAndNoteField) edits the line's name.
 LINE_LABEL = ".o_field_product_label_section_and_note_cell"
+# A cell of Odoo 20 that merges fields holds each in an element naming it.
+LINE_CELL_FIELD = ".o_column_group_field[data-field-name]"
 LINE_LABEL_FIELD = "name"
+# Odoo 20 hides the product of an order line as an optional column: its checkbox is told by the field name.
+OPTIONAL_COLUMNS_TOGGLE = ".o_optional_columns_dropdown_toggle"
+OPTIONAL_COLUMNS_MENU = ".o_optional_columns_dropdown"
+
+
+def optional_column_checkbox(name: str) -> str:
+    return f'{OPTIONAL_COLUMNS_MENU} input[name="{require_field_name(name)}"]'
 # The answer of an object button; Playwright reads a bare path as a whole-URL glob.
 CALL_BUTTON_RESPONSE = "**/web/dataset/call_button**"
 # Odoo 16 and 19 mark with disabled="1" the buttons they disable for the time of a button's action, the reload
@@ -120,7 +153,7 @@ SELECT_MENU_TOGGLER = "input.o_select_menu_toggler"
 SELECT_MENU = ".o_select_menu_menu"
 SELECT_MENU_ITEMS = f"{SELECT_MENU} .o_select_menu_item"
 CHECKBOX = 'input[type="checkbox"]'
-NUMBER_CLASSES = ("o_field_float", "o_field_integer", "o_field_monetary")
+NUMBER_CLASSES = ("o_field_float", "o_field_integer", "o_field_monetary", "o_field_percentage")
 INTEGER_CLASS = "o_field_integer"
 RECORD_IN_ADDRESS = ("() => /[#&]id=[0-9]+/.test(location.hash)"
                      " || /^[/]odoo[/].+[/][0-9]+$/.test(location.pathname)")
@@ -128,6 +161,8 @@ RECORD_IN_ADDRESS = ("() => /[#&]id=[0-9]+/.test(location.hash)"
 SESSION_INFO_ROUTE = "/web/session/get_session_info"
 CALL_KW_ROUTE = "/web/dataset/call_kw/{model}/{method}"
 SESSION_EXPIRED = "odoo.http.SessionExpiredException"
+#: Odoo 20 moved the exception to the ``odoo.http.session`` module: both names tell an expired session.
+SESSION_EXPIRED_NAMES = (SESSION_EXPIRED, "odoo.http.session.SessionExpiredException")
 READ_METHODS = frozenset({"fields_get", "get_views", "search_count", "search_read"})
 
 VIEW_TYPES = ("list", "kanban", "form", "calendar", "pivot", "graph", "activity",
@@ -176,8 +211,9 @@ def field_widget(field: str) -> str:
 
 
 def form_tab(page: str) -> str:
-    """The tab of the notebook page named ``page`` (its ``name`` in the form view)."""
-    return f'{ACTION} .o_notebook a.nav-link[name="{require_field_name(page)}"]'
+    """The tab of the notebook page named ``page`` (its ``name`` in the form view): a link up to Odoo 19, a button
+    on Odoo 20."""
+    return f'{ACTION} .o_notebook :is(a, button).nav-link[name="{require_field_name(page)}"]'
 
 
 def widget_kind(classes: str) -> str:
@@ -196,18 +232,12 @@ def widget_kind(classes: str) -> str:
         return "date"
     if "o_field_selection" in tokens:
         return "selection"
-    if "o_field_boolean" in tokens:
+    # The switch of Odoo 20 (boolean_toggle) keeps the box in an inner element: only its widget carries this word.
+    if "o_field_boolean" in tokens or "o_field_boolean_toggle" in tokens:
         return "boolean"
     if any(token in NUMBER_CLASSES for token in tokens):
         return "number"
     return "text"
-
-
-def form_button(name: str) -> str:
-    """A button of the form's header or button box, by its technical name (``action_confirm``)."""
-    if not re.match(r"^[A-Za-z0-9_.]+$", str(name)):
-        raise OdooRpcError(f"Expected the technical name of a button such as action_confirm, got {name!r}")
-    return f'{ACTION} :is(.o_form_statusbar, .o_statusbar_buttons, .oe_button_box) button[name="{name}"]'
 
 
 def dialog_field_widget(field: str) -> str:
@@ -390,13 +420,17 @@ def list_cell(position: int, field: Optional[str] = None) -> str:
     return f"css={LIST_ROWS} >> nth={position - 1} >> css={cell} >> nth=0"
 
 
+# How an /odoo/ path names a model without a dot (website), which would read as the path of an action.
+MODEL_WITHOUT_DOT = "m-"
+
+
 def parse_web_location(url: str) -> dict:
     """Read the action, model, view type and record id the address carries.
 
     Odoo 16 keeps them in the ``/web#`` fragment (``action=``, ``model=``,
     ``view_type=``, ``id=``). Odoo 19 shows a path, ``/odoo/<action>[/<id>]`` (``/new`` for a new record),
     where ``<action>`` is the action's ``path``, ``action-<id or xmlid>`` or a
-    model name; the model then comes from the action (see `action_lookup`).
+    model name; the model then comes from the action (see ``web_window_action``).
     """
     parts = urlsplit(url)
     if parts.path.startswith("/odoo"):
@@ -408,8 +442,12 @@ def parse_web_location(url: str) -> dict:
                 record_id = None
             else:
                 action, record_id = segment, None
-        return {"scheme": "path", "action": action,
-                "model": action if action and "." in action and not action.startswith("action-") else None,
+        model = None
+        if action and action.startswith(MODEL_WITHOUT_DOT):
+            model = action[len(MODEL_WITHOUT_DOT):]
+        elif action and "." in action and not action.startswith("action-"):
+            model = action
+        return {"scheme": "path", "action": action, "model": model,
                 "view_type": None, "record_id": record_id}
     if parts.path.rstrip("/") == "/web":
         params = dict(parse_qsl(parts.fragment))
@@ -418,24 +456,6 @@ def parse_web_location(url: str) -> dict:
                 "view_type": normalize_view_type(params.get("view_type")),
                 "record_id": int(record) if record.isdigit() else None}
     raise OdooRpcError(f"Not an address of the Odoo web client: {url}")
-
-
-def action_lookup(action: str) -> tuple:
-    """Where to search the action an address names: ``(model, domain)``.
-
-    A bare id is the ``action=`` of an Odoo 16 fragment; an ``/odoo/`` path
-    segment is the action's ``path`` (which starts with a letter), ``action-<id>``
-    or ``action-<xmlid>``, for which ``ir.model.data`` answers with the action's
-    id, to read on ``ir.actions.act_window`` next."""
-    if str(action).isdigit():
-        return "ir.actions.act_window", [["id", "=", int(action)]]
-    if action.startswith("action-"):
-        reference = action[len("action-"):]
-        if reference.isdigit():
-            return "ir.actions.act_window", [["id", "=", int(reference)]]
-        module, _, name = require_xmlid(reference).partition(".")
-        return "ir.model.data", [["module", "=", module], ["name", "=", name]]
-    return "ir.actions.act_window", [["path", "=", action]]
 
 
 def parse_count(text: str) -> int:
@@ -463,7 +483,7 @@ def jsonrpc_result(response: Any, route: str) -> Any:
         error = body["error"] or {}
         name = (error.get("data") or {}).get("name") or ""
         message = (error.get("data") or {}).get("message") or error.get("message") or "error"
-        if name == SESSION_EXPIRED:
+        if name in SESSION_EXPIRED_NAMES:
             raise OdooWebSessionExpired(f"{route}: the web session is closed or expired")
         raise OdooRpcError(f"{route} failed: {name or 'Odoo error'}: {message}")
     if "result" not in body:

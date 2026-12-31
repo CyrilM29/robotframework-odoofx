@@ -7,34 +7,31 @@ through the web session, the reading of the current view, and reads through
 the session cookie, which never send the secret again.
 """
 
+import json
 from typing import Optional, Union
 from urllib.parse import urlsplit
 
 from robot.api import logger
 from robot.api.deco import keyword
 from robot.api.types import Secret
-from robot.libraries.BuiltIn import BuiltIn
-from robot.utils import escape
 
 from . import web_client as wc
 from .rpc import OdooRpcError, detect_version, series_of
+from .web_waits import OdooWebWaits, ends_the_test, wait_while_working
+from .web_window_action import OdooWebWindowAction
 
-# Set on the controller shown before a gesture: the view that replaces it has
-# no such attribute, the old one keeps it (the client mounts a new element per
-# action, even when the address does not change).
+# Set on what is shown before a gesture, a view or a page of its own (Discuss):
+# what replaces it has no such attribute, the old one keeps it (the client mounts
+# a new element per action, even when the address does not change).
 _STALE = "data-odoofx-stale"
-_MARK_STALE = f"(element) => element.setAttribute('{_STALE}', '1')"
-_NEW_VIEW = f"css={wc.ACTION}:not([{_STALE}])"
+_ON_SHOWN = "() => document.querySelectorAll({selector}).forEach((element) => element.{gesture})"
+_MARK_STALE = _ON_SHOWN.format(selector=json.dumps(wc.SHOWN), gesture=f"setAttribute('{_STALE}', '1')")
+_UNMARK_STALE = _ON_SHOWN.format(selector=json.dumps(wc.SHOWN), gesture=f"removeAttribute('{_STALE}')")
+_NEW_VIEW = f"css={wc.SHOWN}:not([{_STALE}]) >> nth=0"
 
 
-class OdooWebKeywords:
+class OdooWebKeywords(OdooWebWindowAction, OdooWebWaits):
     """The web channel of `OdooFxLibrary`, mixed into it."""
-
-    def _browser(self, name: str, *args):
-        # run_keyword reads its arguments as Robot data: unescaped, a typed value
-        # or a script would lose its backslashes, resolve ${...} and bind name=.
-        return BuiltIn().run_keyword(f"Browser.{name}",
-                                     *(escape(arg) if isinstance(arg, str) else arg for arg in args))
 
     def _origin(self) -> str:
         parts = urlsplit(self._browser("Get Url"))
@@ -46,17 +43,36 @@ class OdooWebKeywords:
         return self._browser("Get Attribute", selector, name)
 
     def _mark_current_view(self) -> None:
-        if self._browser("Get Element Count", wc.ACTION):
-            self._browser("Evaluate JavaScript", wc.ACTION, _MARK_STALE)
+        if self._browser("Get Element Count", wc.SHOWN):
+            self._browser("Evaluate JavaScript", None, _MARK_STALE)
 
     def _unmark_current_view(self) -> None:
-        self._browser("Evaluate JavaScript", wc.ACTION, f"(element) => element.removeAttribute('{_STALE}')")
+        self._browser("Evaluate JavaScript", None, _UNMARK_STALE)
 
     def _wait_for_new_view(self) -> None:
         self._browser("Wait For Elements State", _NEW_VIEW, "visible")
         classes = self._optional_attribute(_NEW_VIEW, "class") or ""
         if wc.VIEW_CONTROLLER_CLASS in classes.split():
             self._browser("Wait For Elements State", f"{_NEW_VIEW} >> css={wc.RENDERER} >> nth=0", "visible")
+        self._wait_for_the_server()
+        self._hold_the_page_awaited()
+
+    def _wait_for_the_menu(self, xmlid: str) -> None:
+        """Wait for what the menu just clicked opens, and say so at once when it is no view."""
+        self._browser("Wait For Elements State", f"{_NEW_VIEW.removesuffix(' >> nth=0')}, {wc.DIALOG} >> nth=0", "visible")
+        if self._browser("Get Element Count", wc.DIALOG) and not self._browser("Get Element Count", _NEW_VIEW):
+            self._unmark_current_view()
+            raise OdooRpcError(f"The menu {xmlid} opened a dialog over the page, not a view: Navigate To Menu reaches "
+                               f"views and pages only. The dialog is left open: {self._how_to_close_the_dialog()}")
+        self._wait_for_new_view()
+
+    def _behind_the_dialog(self, xmlid: str) -> str:
+        return (f"The menu {xmlid} is out of reach behind the dialog open over the page: "
+                f"{self._how_to_close_the_dialog()}")
+
+    def _how_to_close_the_dialog(self) -> str:
+        with_form = self._browser("Get Element Count", wc.DIALOG_FORM)
+        return f"Close Odoo Web {'Dialog' if with_form else 'Message Box'} closes it"
 
     def _form_is_unsaved(self) -> bool:
         if self._browser("Get Element Count", wc.FORM_STATE) != 1:
@@ -66,13 +82,34 @@ class OdooWebKeywords:
         # its onchange answered (measured on odoo16, 2026-11-16), and would save the typing on leaving the form.
         if self._web_filled or self._browser("Get Element Count", wc.FORM_DIRTY):
             return True
+        if self._browser("Get Element Count", wc.SETTINGS_FORM):
+            return False
         return wc.parse_web_location(self._browser("Get Url"))["record_id"] is None
 
     def _refuse_leaving_unsaved_form(self, gesture: str) -> None:
-        # Odoo saves a form it leaves: a failed test would write what it left half-typed.
-        if self._form_is_unsaved():
-            raise OdooRpcError(f"{gesture} refused: the form shown holds unsaved changes that Odoo would save "
-                               "on leaving it; call Save Odoo Web Record or Discard Odoo Web Changes first")
+        # Odoo saves a form it leaves: a failed test would write what it left half-typed. It never saves the settings by
+        # itself: it opens a dialog to ask, over the page the next gesture would then act on (measured on 16, 19 and 20).
+        if not self._form_is_unsaved():
+            return
+        if self._browser("Get Element Count", wc.SETTINGS_FORM):
+            raise OdooRpcError(f"{gesture} refused: the settings page holds unsaved changes, and Odoo would stop to ask "
+                               "what to do with them; call Discard Odoo Web Changes first")
+        raise OdooRpcError(f"{gesture} refused: the form shown holds unsaved changes that Odoo would save on leaving "
+                           "it; call Save Odoo Web Record or Discard Odoo Web Changes first")
+
+    def _refuse_a_page_without_view(self) -> None:
+        if self._browser("Get Element Count", wc.SHOWN) and not self._browser("Get Element Count", wc.VIEW):
+            raise OdooRpcError("The page shows no view of a model but a page of its own, like Discuss, where a login "
+                               "lands: open a view first, with Navigate To Menu")
+
+    def _shown_view_type(self) -> str:
+        wait_while_working(self._refuse_a_page_without_view, self._page_activity)
+        try:
+            return wc.view_type_from_classes(self._browser("Get Attribute", f"css={wc.ACTION}", "class"))
+        except OdooRpcError:
+            if self._browser("Get Element Count", wc.ACTIVITY_VIEW):  # Odoo 16 names it inside the view only
+                return "activity"
+            raise
 
     def _call_web_session(self, model: str, method: str, args: list, kwargs: dict):
         if method not in wc.READ_METHODS:
@@ -102,26 +139,47 @@ class OdooWebKeywords:
     def log_in_to_odoo_web_client(self, url: str, database: str, login: str,
                                   password: Union[Secret, str],
                                   expected_series: Optional[int] = None,
-                                  allow_write: bool = False) -> dict:
+                                  allow_write: bool = False,
+                                  keep_inherited_companies: bool = False) -> dict:
         """Log in through the login page of ``database`` and prove the target.
 
         Needs a page opened by Browser (``New Page``). ``expected_series`` (16,
         19...) makes the keyword fail before the login page is even opened when
         the server runs another major version; once logged in, the web session
         must name ``database`` and the same series. The secret is filled with
-        Browser's ``Fill Secret`` and never logged. Returns the session's
-        target (url, database, server_version, series, uid, login, lang,
-        base_url, allow_write), never the secret.
+        Browser's ``Fill Secret`` and never logged. A ``cids`` cookie another
+        account left in the browser is removed first, so that each login
+        starts from the companies of its own user (Odoo 16 keeps it after a
+        logout), unless ``keep_inherited_companies`` is true: the cookie is
+        then left as the previous account left it, to observe what Odoo does
+        with it. The list of accounts already logged in that Odoo 19 shows
+        instead of the form is passed through. Returns the session's target
+        (url, database, server_version, series, uid, login, lang, base_url,
+        allow_write) and the ``companies`` the screen applies (``current``
+        and ``allowed``, `Get Odoo Web Companies`), never the secret.
 
         ``allow_write`` opts in to the gestures that write through the screen
         (`Save Odoo Web Record`), journaled like the RPC writes; it is off by
         default, as for `Connect To Odoo`. Pair it with ``expected_series``.
 
-        Example:
+        Example on Odoo 16:
         | ${session}=    `Log In To Odoo Web Client`    http://127.0.0.1:8016    odoo16    admin    ${PASSWORD}
         | ...    expected_series=16    allow_write=${TRUE}
         | Should Be Equal    ${session}[database]    odoo16
         | Should Be True    ${session}[allow_write]
+        | Should Be Equal As Integers    ${session}[companies][current]    1
+        | `Set Odoo Web Companies`    2    1
+        | `Log Out Of Odoo Web Client`
+        | ${session}=    `Log In To Odoo Web Client`    http://127.0.0.1:8016    odoo16    demo    ${DEMO_PASSWORD}
+        | ...    expected_series=16    keep_inherited_companies=${TRUE}
+        | Should Be Equal As Integers    ${session}[companies][current]    2
+
+        Example on Odoo 19:
+        | ${session}=    `Log In To Odoo Web Client`    http://127.0.0.1:8069    odoo19    admin    ${PASSWORD}
+        | ...    expected_series=19    allow_write=${TRUE}
+        | Should Be Equal    ${session}[database]    odoo19
+        | Should Be True    ${session}[allow_write]
+        | Should Be Equal As Integers    ${session}[companies][current]    1
         """
         self._web_writes, self._web_filled = False, set()
         secret = password if isinstance(password, Secret) else Secret(str(password))
@@ -135,11 +193,14 @@ class OdooWebKeywords:
             raise OdooRpcError(
                 f"Wrong target: {base} runs Odoo {server_version}, expected series {expected_series}")
         self._browser("Go To", wc.login_url(base, database))
-        self._browser("Wait For Elements State", wc.LOGIN_FIELD, "visible")
+        if not keep_inherited_companies:
+            self._forget_inherited_companies()
+        self._show_login_form()
         self._browser("Fill Text", wc.LOGIN_FIELD, login)
         self._browser("Fill Secret", wc.PASSWORD_FIELD, secret)
         self._browser("Click", wc.LOGIN_SUBMIT)
         self._browser("Wait For Elements State", wc.CLIENT_OR_LOGIN_ERROR, "visible")
+        self._hold_the_page_awaited()
         if self._browser("Get Element Count", wc.LOGIN_ERROR):
             raise OdooRpcError(f"Odoo refused the login {login!r} on database {database}")
         info = self.get_odoo_web_session_info()
@@ -153,7 +214,7 @@ class OdooWebKeywords:
         logger.info(f"Logged in to {base} database {database} as {login}: Odoo "
                     f"{info['server_version']}, uid {info['uid']}, writes "
                     f"{'allowed' if allow_write else 'off'}")
-        return {**info, "allow_write": self._web_writes}
+        return {**info, "allow_write": self._web_writes, "companies": self._screen_companies()}
 
     @keyword("Get Odoo Web Session Info")
     def get_odoo_web_session_info(self) -> dict:
@@ -205,8 +266,11 @@ class OdooWebKeywords:
         chosen in the applications menu; the next ones are menus of that
         application, a dropdown group before its entry
         (``sale.sale_order_menu    sale.menu_sale_quotations``). Waits until
-        the view of the reached menu replaces the one shown before, even when
-        the address stays the same.
+        the view of the reached menu, or its page of its own (Discuss),
+        replaces the one shown before, even when the address stays the same.
+        An application that is not in the menu fails and leaves the page as it
+        was, the menu closed. A dialog open over the page is refused at once,
+        with the keyword that closes it, and stays open.
 
         Example:
         | `Navigate To Menu`    sale.sale_menu_root
@@ -216,25 +280,51 @@ class OdooWebKeywords:
             raise OdooRpcError("Navigate To Menu needs at least the application's root menu")
         root, *sections = [wc.require_xmlid(xmlid) for xmlid in menu_xmlids]
         self._refuse_leaving_unsaved_form("Navigate To Menu")
+        if self._browser("Get Element Count", wc.DIALOG):
+            # One the server is about to close is no obstacle.
+            self._wait_for_the_server()
+            if self._browser("Get Element Count", wc.DIALOG):
+                raise OdooRpcError(self._behind_the_dialog(root))
         self._mark_current_view()
-        self._browser("Click", wc.APPS_MENU_TOGGLE)
-        self._browser("Click", wc.app_entry(root))
-        self._wait_for_new_view()
+        try:
+            self._browser("Click", wc.APPS_MENU_TOGGLE)
+            self._browser("Click", wc.app_entry(root))
+        except Exception as failure:
+            self._refuse_an_absent_menu(root, "the applications menu", failure)
+        self._wait_for_the_menu(root)
         for xmlid in sections:
             selector = wc.section_entry(xmlid)
-            classes = self._optional_attribute(selector, "class") or ""
-            if "dropdown-toggle" in classes.split():
+            try:
+                classes = self._optional_attribute(selector, "class") or ""
+                if "dropdown-toggle" in classes.split():
+                    self._browser("Click", selector)
+                    continue
+                self._mark_current_view()
                 self._browser("Click", selector)
-                continue
-            self._mark_current_view()
-            self._browser("Click", selector)
-            self._wait_for_new_view()
+            except Exception as failure:
+                self._refuse_an_absent_menu(xmlid, f"the menu of {root}", failure)
+            self._wait_for_the_menu(xmlid)
+
+    def _refuse_an_absent_menu(self, xmlid: str, where: str, failure: Exception) -> None:
+        if ends_the_test(failure):
+            raise failure
+        if self._browser("Get Element Count", wc.DIALOG):
+            raise OdooRpcError(f"{self._behind_the_dialog(xmlid)}. {failure}") from failure
+        # Left open, the click of the next navigation on its button would close it, and that navigation fail too.
+        try:
+            self._browser("Keyboard Key", "press", "Escape")
+            self._browser("Wait For Elements State", f"css={wc.ANY_OPEN_MENU} >> nth=0", "detached")
+        except Exception as unclosed:
+            logger.info(f"The menu could not be closed: {unclosed}")
+        raise OdooRpcError(f"No entry {xmlid} in {where}: the external id is another one, its module is not installed, "
+                           "or this user has no right to it (a group of entries is named before its entry). "
+                           f"{failure}") from failure
 
     @keyword("Get Odoo Web Current App")
     def get_odoo_web_current_app(self) -> str:
         """The external id of the application whose menu bar is shown.
 
-        Read on the brand of the menu bar, which carries it on Odoo 16 and 19.
+        Read on the brand of the menu bar, which carries it on Odoo 16, 19 and 20.
 
         Example:
         | ${app}=    `Get Odoo Web Current App`
@@ -248,22 +338,24 @@ class OdooWebKeywords:
 
     @keyword("Get Odoo Web View")
     def get_odoo_web_view(self) -> dict:
-        """The view shown: ``model``, ``view_type`` (``list``, ``kanban``, ``form``...),
-        ``action`` and ``record_id`` (``None`` outside a record).
+        """The view shown: ``model``, ``view_type`` (``list``, ``kanban``, ``form``,
+        ``calendar``, ``pivot``...), ``action`` and ``record_id`` (``None`` outside a record).
 
         The type is read on the view's classes; the address (Odoo 16) and the
         active button of the view switcher (actions with several views) must
         agree with it when they name one. The model is read on the address (Odoo 16)
-        or, when the address does not carry it (Odoo 19), on the action it
-        names, through the web session.
+        or, when the address does not carry it (from Odoo 19), on the action it
+        names: the one the page keeps, else the server's, through the web
+        session. A page of its own (Discuss, where a
+        login lands) shows no view: it is said so once the page is at rest.
 
         Example:
         | ${view}=    `Get Odoo Web View`
         | Should Be Equal    ${view}[model]    sale.order
         | Should Be Equal    ${view}[view_type]    list
         """
+        view_type = self._shown_view_type()
         location = wc.parse_web_location(self._browser("Get Url"))
-        view_type = wc.view_type_from_classes(self._browser("Get Attribute", f"css={wc.ACTION}", "class"))
         if location["view_type"] and location["view_type"] != view_type:
             raise OdooRpcError(f"The address names a {location['view_type']} view, "
                                f"the page shows a {view_type} view")
@@ -275,33 +367,20 @@ class OdooWebKeywords:
         return {"model": model, "view_type": view_type, "action": location["action"],
                 "record_id": location["record_id"]}
 
-    def _model_of_action(self, action: Optional[str]) -> str:
-        return self._read_window_action(action, ["res_model"])["res_model"]
-
-    def _read_window_action(self, action: Optional[str], fields: list) -> dict:
-        """The ``fields`` of the window action the address names (see `action_lookup`)."""
-        if not action:
-            raise OdooRpcError("The address names no action")
-        model, domain = wc.action_lookup(action)
-        if model == "ir.model.data":
-            found = self._call_web_session(model, "search_read", [], {
-                "domain": domain, "fields": ["res_id"], "limit": 1})
-            domain = [["id", "=", found[0]["res_id"] if found else 0]]
-        found = self._call_web_session("ir.actions.act_window", "search_read", [], {
-            "domain": domain, "fields": fields, "limit": 1})
-        if not found:
-            raise OdooRpcError(f"No window action matches the address segment {action!r}")
-        return found[0]
-
     @keyword("Count Odoo Web View Records")
     def count_odoo_web_view_records(self) -> int:
         """The records the list (rows) or kanban (cards, without the empty ghosts) shows.
+
+        An empty view draws sample records under its help text: none of
+        them is counted (0).
 
         Example:
         | ${shown}=    `Count Odoo Web View Records`
         | Should Be True    ${shown} >= 1
         """
-        view_type = wc.view_type_from_classes(self._browser("Get Attribute", f"css={wc.ACTION}", "class"))
+        view_type = self._shown_view_type()
+        if self._browser("Get Element Count", wc.SAMPLE_DATA):
+            return 0  # an empty view draws sample records, measured on Odoo 16 and 19
         if view_type == "list":
             return self._browser("Get Element Count", wc.LIST_ROWS)
         if view_type == "kanban":
@@ -393,7 +472,7 @@ class OdooWebKeywords:
         | ${reference}=    `Get Odoo Web List Cell Text`    1    name
         | Should Start With    ${reference}    S
         """
-        view_type = wc.view_type_from_classes(self._browser("Get Attribute", f"css={wc.ACTION}", "class"))
+        view_type = self._shown_view_type()
         if view_type != "list":
             raise OdooRpcError(f"A {view_type} view has no cells: the cell text is read on a list")
         shown = self._browser("Get Element Count", wc.LIST_ROWS)
@@ -445,7 +524,10 @@ class OdooWebKeywords:
 
     @keyword("Log Out Of Odoo Web Client")
     def log_out_of_odoo_web_client(self) -> None:
-        """Log out through the user menu and wait for the login page.
+        """Log out through the user menu, wait for the login page, then for the server to have closed the session.
+
+        The page shown is not the proof: Odoo 19 may show the accounts
+        already logged in instead of the login form.
 
         Refused while a form holds unsaved changes, which Odoo would save on
         leaving it (measured on Odoo 19): save or discard them first. The
@@ -458,8 +540,9 @@ class OdooWebKeywords:
         """
         self._refuse_leaving_unsaved_form("Log Out Of Odoo Web Client")
         self._browser("Click", wc.USER_MENU_TOGGLE)
+        self._expect_next_page()
         self._browser("Click", wc.LOGOUT_ENTRY)
-        self._browser("Wait For Elements State", wc.LOGIN_FIELD, "visible")
+        self._wait_logged_out()
         self._web_writes = False
 
     @keyword("Count Odoo Records Through Web Session")
@@ -467,7 +550,7 @@ class OdooWebKeywords:
                                                context: Optional[dict] = None) -> int:
         """Count the records of ``model`` matching ``domain``, with the page's session cookie.
 
-        The same route on Odoo 16 and 19, where the RPC channel changes
+        The same route on Odoo 16, 19 and 20, where the RPC channel changes
         protocol and secret. Without ``allowed_company_ids`` in ``context``
         the count spans every company of the user, not only the one the
         screen shows.

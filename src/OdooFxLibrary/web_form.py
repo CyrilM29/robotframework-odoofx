@@ -4,7 +4,8 @@ A value is typed or picked the way a user does it, then read back on the
 screen: a field the client did not take fails the keyword at once. A
 relational value is picked among the client's proposals by its exact name,
 never through the Create or Search more options, which would write or open a
-dialog. Typed text is committed by leaving the field (Tab): Odoo marks the
+dialog. Typed text is committed by leaving the field (Tab, or no key at all
+where the client proposes companies: Odoo 20 picks one on Tab): Odoo marks the
 form as changed only then. In a line of a one2many it is committed by the
 ``change`` event the browser fires on leaving a field: Tab on the last cell of
 the last line adds a line (Odoo 16 and 19).
@@ -17,8 +18,10 @@ from robot.api import logger
 from robot.api.deco import keyword
 
 from . import web_client as wc
+from . import web_language as wl
 from . import web_numbers as wn
 from .rpc import OdooRpcError, compact
+from .web_waits import ends_the_test
 
 # Each proposal as [its whole text, its label without what it sets apart, that set-apart text]: Odoo 19 shows a
 # product's internal reference in a muted span after its name, where Odoo 16 shows the display name whole.
@@ -32,6 +35,9 @@ _CHECKED_RADIO = "(widget) => (widget.querySelector('input.o_radio_input:checked
 _INVALID_NAMES = ("(action) => [...action.querySelectorAll('.o_field_invalid[name]')]"
                   ".map((field) => field.getAttribute('name'))")
 _CHANGE = "(input) => input.dispatchEvent(new Event('change', {bubbles: true}))"
+# On Odoo 20, Tab in a field that proposes companies picks the first one, once the online service has answered, and
+# saves the record: such a field is left without any key.
+_LEFT_A_FIELD_THAT_PROPOSES = "(input) => { if (!input.closest('.o-autocomplete')) return false; input.blur(); return true; }"
 
 
 def _includes(script: str, text: str) -> str:
@@ -42,19 +48,38 @@ def _includes(script: str, text: str) -> str:
 class OdooWebFormKeywords:
     """Form entry of the web channel of `OdooFxLibrary`, mixed into it with `OdooWebKeywords`."""
 
+    _unread_language_said = False
+
     def _single_widget(self, field: str) -> str:
         widget = wc.field_widget(field)
-        shown = self._browser("Get Element Count", widget)
+        shown = self._count_once_shown(widget)
         if shown != 1:
-            raise OdooRpcError(f"The view shows {shown} widgets of field {field}, expected one: "
-                               "a field of another tab is shown after `Select Odoo Web Form Tab`")
+            raise OdooRpcError((self._field_the_model_lacks(field) if not shown else "")
+                               or f"The view shows {shown} widgets of field {field}, expected one: "
+                                  "a field of another tab is shown after `Select Odoo Web Form Tab`")
         return widget
 
-    def _journal_web_write(self, gesture: str, operation: str, method: str, model: str,
-                           record_id: Optional[int], fields: Optional[set] = None) -> dict:
+    def _field_the_model_lacks(self, field: str) -> str:
+        """Says that the model shown does not offer ``field`` to the user, ``""`` when it does or cannot tell."""
+        try:
+            model = self.get_odoo_web_view()["model"]
+            offered = self._call_web_session(model, "fields_get", [[field]], {"attributes": ["type"]})
+        except Exception as error:
+            if ends_the_test(error):
+                raise
+            return ""
+        return "" if field in offered else (
+            f"Model {model} offers no field {field} to this user: this Odoo version removed or renamed it, its module "
+            "is not installed, or it is reserved to a group; `Get Odoo Model Fields` lists those it offers")
+
+    def _require_web_writes(self, gesture: str) -> None:
         if not self._web_writes:
             raise OdooRpcError(f"Writes are off: {gesture} refused, log in to the web client "
                                "with allow_write=${TRUE}")
+
+    def _journal_web_write(self, gesture: str, operation: str, method: str, model: str,
+                           record_id: Optional[int], fields: Optional[set] = None) -> dict:
+        self._require_web_writes(gesture)
         entry = {"seq": len(self._journal) + 1, "phase": "planned", "operation": operation,
                  "database": self.get_odoo_web_session_info()["database"], "model": model, "method": method,
                  "ids": [record_id] if record_id is not None else [],
@@ -97,7 +122,7 @@ class OdooWebFormKeywords:
     def _commit_typed(self, target: str, in_line: bool) -> None:
         if in_line:
             self._browser("Evaluate JavaScript", target, _CHANGE)
-        else:
+        elif not self._browser("Evaluate JavaScript", target, _LEFT_A_FIELD_THAT_PROPOSES):
             self._browser("Press Keys", target, "Tab")
 
     def _type_text(self, widget: str, field: str, text: str, in_line: bool = False) -> None:
@@ -136,8 +161,17 @@ class OdooWebFormKeywords:
             raise OdooRpcError(f"Field {field} did not take the option {value!r}")
 
     def _lang_format(self) -> dict:
-        """The date format, decimal point and thousands separator of the web session's language."""
+        """The date format, decimal point and thousands separator of the web session's language.
+
+        Refuses when the page still shows the language it was loaded with and the session answers another."""
         lang = self.get_odoo_web_session_info()["lang"]
+        shown = self._browser("Evaluate JavaScript", None, wl.PAGE_LANGUAGE)
+        stale, unread = wl.stale_language_message(shown, lang), wl.unread_language_message(shown, lang)
+        if stale:
+            raise OdooRpcError(stale)
+        if unread and not self._unread_language_said:
+            logger.warn(unread)
+            self._unread_language_said = True
         found = self._call_web_session("res.lang", "search_read", [], {
             "domain": [["code", "=", lang]], "fields": ["date_format", "decimal_point", "thousands_sep"],
             "limit": 1})
@@ -199,6 +233,8 @@ class OdooWebFormKeywords:
 
         Waits until the form replaces the view. Nothing is written before
         `Save Odoo Web Record`; `Discard Odoo Web Changes` drops the record.
+        When the New button is a menu (the quotations list of Odoo 20: a blank
+        quotation, then the templates), its first entry is taken, the blank record.
 
         Example:
         | `Navigate To Menu`    contacts.menu_contacts
@@ -209,8 +245,11 @@ class OdooWebFormKeywords:
         if not self._browser("Get Element Count", wc.NEW_RECORD_BUTTON):
             raise OdooRpcError("The view shown offers no New button: open a list or a kanban first")
         self._web_filled = set()
+        opens_menu = bool(self._browser("Get Element Count", wc.NEW_RECORD_MENU))
         self._mark_current_view()
         self._browser("Click", f"css={wc.NEW_RECORD_BUTTON} >> nth=0")
+        if opens_menu:
+            self._browser("Click", f"css={wc.NEW_RECORD_MENU_FIRST_ENTRY}")
         self._wait_for_new_view()
         view_type = wc.view_type_from_classes(self._browser("Get Attribute", f"css={wc.ACTION}", "class"))
         if view_type != "form":
@@ -221,7 +260,8 @@ class OdooWebFormKeywords:
         """Enter ``value`` in the field of technical name ``field`` of the form shown.
 
         - text, email, phone, url and other input fields: ``value`` is typed,
-          then the field is left so that Odoo takes it;
+          then the field is left so that Odoo takes it; a company the client
+          proposes from an online service (name, VAT number) is never picked;
         - radio buttons: ``value`` is the option's technical code (``company``);
         - many2one and many2many tags: ``value`` is the exact name of the
           record to pick, as the client proposes it, or its database id (an
@@ -234,29 +274,35 @@ class OdooWebFormKeywords:
           its label, which is translated and changes between versions: the
           label is read through the web session in the user's language, then
           chosen in the field's list (a native one on Odoo 16, a menu on 19);
-        - checkboxes: ``value`` is ``${TRUE}`` or ``${FALSE}``; the box is
-          clicked only when its state differs;
-        - numbers (integer, float, monetary): ``value`` is a number (``2``,
-          ``2.5``, ``${2.5}``), typed with the decimal point of the user's
-          language (read in ``res.lang``), never a written format; read back
-          as a number, whatever format Odoo shows it in afterwards.
+        - checkboxes and switches (Odoo 20 draws a boolean as a switch):
+          ``value`` is ``${TRUE}`` or ``${FALSE}``; the box is clicked only
+          when its state differs;
+        - numbers (integer, float, monetary, percentage): ``value`` is a number
+          (``2``, ``2.5``, ``${2.5}``), typed with the decimal point of the
+          user's language (read in ``res.lang``), never a written format; read
+          back as a number, whatever format Odoo shows it in afterwards. A
+          percentage is the number shown (``50`` for 50 %), not the stored
+          fraction, which Odoo may recompute (``0.5000001``).
 
         Fails at once when the field is absent from the view (another tab, see
         `Select Odoo Web Form Tab`), read-only, or does not show the value
         afterwards. Writes nothing to the database before `Save Odoo Web Record`.
+        A date or a number is refused, with the remedy, when the page still
+        shows the language it was loaded with and the web session now answers
+        another (a language given by RPC): reload the page first.
 
         Example:
         | `Navigate To Menu`    contacts.menu_contacts
         | `Open New Odoo Web Form`
         | `Fill Odoo Web Field`    name    ${marker} Contact
-        | `Fill Odoo Web Field`    company_type    company
+        | `Fill Odoo Web Field`    city    Brest
         | `Fill Odoo Web Field`    country_id    ${country_id}
         | `Discard Odoo Web Changes`
         | `Navigate To Menu`    sale.sale_menu_root
         | `Open New Odoo Web Form`
         | `Select Odoo Web Form Tab`    other_information
         | `Fill Odoo Web Field`    picking_policy    one
-        | `Fill Odoo Web Field`    require_payment    ${FALSE}
+        | `Fill Odoo Web Field`    require_signature    ${FALSE}
         """
         self._web_filled.add(field)
         self._fill_widget(self._single_widget(field), None, field, value)
@@ -346,11 +392,11 @@ class OdooWebFormKeywords:
         The text of an input field or of a read-only field, the name of a
         many2one record, the technical code of the checked radio option or of
         the chosen selection option (``None`` when none is), the state of a
-        checkbox (``True`` or ``False``), the list of names of many2many tags,
-        the ISO date of a date field (``""`` when empty), the number of a
-        float, integer or monetary field, read in the user's format without
-        its currency symbol (an integer for an integer field, ``None`` when
-        empty).
+        checkbox or switch (``True`` or ``False``), the list of names of
+        many2many tags, the ISO date of a date field (``""`` when empty), the
+        number of a float, integer, monetary or percentage field, read in the
+        user's format without its currency symbol (an integer for an integer
+        field, ``None`` when empty; ``50.0`` for a percentage shown ``50``).
 
         Example:
         | `Navigate To Menu`    contacts.menu_contacts
@@ -469,9 +515,9 @@ class OdooWebFormKeywords:
         """Drop the pending changes of the form shown, without writing anything.
 
         A new record is dropped and the client goes back to the previous view
-        (Odoo 16 and 19); a saved record shows its saved values again. A saved
-        record without pending change is left as it is; after a typing, Odoo's
-        mark of the change is waited for first.
+        (Odoo 16, 19 and 20); a saved record shows its saved values again. A saved
+        record without pending change is left as it is, like the settings page;
+        after a typing, Odoo's mark of the change is waited for first.
 
         Example:
         | `Fill Odoo Web Field`    city    Quimper
@@ -479,7 +525,8 @@ class OdooWebFormKeywords:
         | ${city}=    `Get Odoo Web Field Value`    city
         | Should Be Equal    ${city}    Brest
         """
-        if self._require_form() is None:
+        settings = bool(self._browser("Get Element Count", wc.SETTINGS_FORM))
+        if self._require_form() is None and not settings:
             self._web_filled = set()
             self._mark_current_view()
             self._browser("Click", wc.DISCARD_BUTTON)
@@ -490,4 +537,7 @@ class OdooWebFormKeywords:
         if not marked:
             return
         self._browser("Click", wc.DISCARD_BUTTON)
+        if settings:  # their form is never marked saved
+            self._browser("Wait For Elements State", f"css={wc.FORM_DIRTY}", "detached")
+            return
         self._browser("Wait For Elements State", f"css={wc.FORM_STATE}.o_form_saved", "visible")

@@ -31,7 +31,7 @@ from robot.api.types import Secret
 
 from .http_log import masked_message, masked_secrets, masked_url, request_lines, response_lines
 from .http_odoo_write_guard import (OdooRpcCall, is_odoo_read_call, read_odoo_rpc_call, read_write_outcome,
-                                    refusal_of)
+                                    refusal_of, url_as_sent)
 from .rpc import OdooRpcError
 
 ANY_STATUS = ("any", "anything")
@@ -107,14 +107,14 @@ def timeout_of(timeout: Any) -> Any:
 
 @contextmanager
 def sent_once(session: Optional[requests.Session], url: str) -> Iterator[None]:
-    """``session`` sends to the origin of ``url`` with no retry for the time of the block: a write is sent once.
+    """``session`` sends to the origin ``url`` reaches with no retry for the time of the block: a write is sent once.
 
     A request without a session goes through requests' own session, which retries nothing.
     """
     if session is None:
         yield
         return
-    parts = urlsplit(url)
+    parts = urlsplit(url_as_sent(url))
     prefix = f"{parts.scheme}://{parts.netloc}/"
     previous = session.adapters.get(prefix)
     session.mount(prefix, requests.adapters.HTTPAdapter(max_retries=0))
@@ -138,9 +138,18 @@ def database_header_of(session: Optional[requests.Session], headers: Any) -> str
 def never_reached(exc: requests.RequestException) -> bool:
     """True when the request never reached the server, so that its write did not run."""
     if isinstance(exc, (requests.ConnectTimeout, requests.exceptions.InvalidURL, requests.exceptions.MissingSchema,
-                        requests.exceptions.InvalidSchema)):
+                        requests.exceptions.InvalidSchema, requests.exceptions.InvalidHeader,
+                        requests.exceptions.InvalidJSONError)):
         return True
     return isinstance(exc, requests.ConnectionError) and "NewConnectionError" in repr(exc)
+
+
+def sent_files(files: Any, data: Any) -> list:
+    """The open files a request was given: its body, and those of ``files`` in every form requests accepts (a mapping
+    or a list of pairs, whose value is the file or a tuple holding it)."""
+    values = files.values() if hasattr(files, "values") else [pair[1] for pair in files or ()]
+    parts = [part for value in [*values, data] for part in (value if isinstance(value, tuple) else (value,))]
+    return [part for part in parts if hasattr(part, "close") and hasattr(part, "read")]
 
 
 class OdooHttpRequestKeywords:
@@ -181,9 +190,8 @@ class OdooHttpRequestKeywords:
         try:
             return self._send_http_once(method, session, url, kwargs)
         finally:
-            for sent in list((kwargs.get("files") or {}).values()) + [kwargs.get("data")]:
-                if hasattr(sent, "close") and hasattr(sent, "read"):
-                    sent.close()
+            for sent in sent_files(kwargs.get("files"), kwargs.get("data")):
+                sent.close()
 
     def _send_http_once(self, method: str, session: Optional[requests.Session], url: str,
                         kwargs: dict) -> requests.Response:
@@ -198,7 +206,7 @@ class OdooHttpRequestKeywords:
         sender = getattr(session, method) if session is not None else getattr(requests, method)
         target = joined_url(session.url if session is not None else "", url)
         call = read_odoo_rpc_call(target, kwargs.get("json"), kwargs.get("data"),
-                                  database_header_of(session, kwargs.get("headers")))
+                                  database_header_of(session, kwargs.get("headers")), kwargs.get("files"))
         entry = None
         if call is not None and not is_odoo_read_call(call):
             entry = self._plan_odoo_http_write(call, method, target)
@@ -213,6 +221,12 @@ class OdooHttpRequestKeywords:
                 self._settle_http_write(entry, "failed" if never_reached(exc) else "unknown",
                                         f"{type(exc).__name__}: {message}"[:300])
             raise type(exc)(message, request=exc.request, response=exc.response) from None
+        except BaseException as exc:
+            if entry is not None:
+                # What requests refuses to prepare never left; a timeout of the test may come after the send.
+                self._settle_http_write(entry, "failed" if isinstance(exc, (TypeError, ValueError)) else "unknown",
+                                        f"{type(exc).__name__} while the request was sent")
+            raise
         if entry is not None:
             self._settle_http_write(entry, *read_write_outcome(call, response.status_code, response.content))
         response.odoofx_secrets = frozenset(secrets)
@@ -272,9 +286,11 @@ class OdooHttpRequestKeywords:
 
         A write on Odoo is guarded, whatever the verb: a call of its RPC routes
         (``/web/dataset/call_kw``, ``call_button``, ``resequence``,
-        ``/json/2/...``, ``/xmlrpc/2/object``, ``/jsonrpc``) or a website form,
-        read from the body (Odoo ignores the model and method of the path of
-        ``call_kw``), whose method is not a read (``search_read``, ``read``,
+        ``/web/dataset/call``, ``/json/2/...``, ``/xmlrpc/2/object``,
+        ``/jsonrpc``) or a website form, also behind the language code of the
+        website (``/fr/web/dataset/call_kw``), read from the body (Odoo
+        ignores the model and method of the path of ``call_kw``), whose method
+        is not a read (``search_read``, ``read``,
         ``search_count``...: an unknown method counts as a write), on any host.
         It is refused before anything is sent unless `Connect To Odoo` proved
         that target, by the same origin (the path normalized first) and the
@@ -283,12 +299,14 @@ class OdooHttpRequestKeywords:
         session is not read), and opened it with
         ``allow_write=${TRUE}`` (``Not connected``, ``not the proven target``,
         ``not the proven database``, ``Writes are off``); a write by HEAD, the
-        database service but ``list``, and the database manager are never
-        sent. A gateway status (502, 503, 504) leaves the outcome unknown. An accepted write
+        database service but ``list``, and the database manager but its lists
+        (``list``, ``manager``, ``selector``) are never sent. A gateway status (502, 503, 504) leaves the outcome unknown. An accepted write
         enters `Get Odoo Write Journal` (channel ``http``), is sent once, with
         no retry and no redirect followed, and its outcome is read in the
         answer (``done``, ``failed``, ``unknown`` to reconcile by reading).
-        Every other request keeps the behaviour of RequestsLibrary. The guard
+        Every other request keeps the behaviour of RequestsLibrary; a JSON-RPC
+        API that is not Odoo keeps it too, except at the bare path
+        ``/jsonrpc``, always read as the route of Odoo. The guard
         is a net against an accident (a wrong target, a forgotten write, a
         double send), not a security boundary: Odoo's access rights stay the
         control on the server.
@@ -298,7 +316,7 @@ class OdooHttpRequestKeywords:
         | ${session_info}=    `POST On Session`    anonymous    /web/session/get_session_info
         | ...    json=${{{"jsonrpc": "2.0", "method": "call", "params": {}}}}
         | Should Be Equal As Integers    ${session_info.status_code}    200
-        | Should Be Equal    ${session_info.json()}[error][data][name]    odoo.http.SessionExpiredException
+        | Should End With    ${session_info.json()}[error][data][name]    .SessionExpiredException
         | `Disconnect From Odoo`
         | Run Keyword And Expect Error    GLOB:*Not connected: call Connect To Odoo first*
         | ...    `POST On Session`    anonymous    /web/dataset/call_kw
@@ -334,7 +352,7 @@ class OdooHttpRequestKeywords:
         | `Create Session`    anonymous    http://127.0.0.1:8016
         | ${patch}=    `PATCH On Session`    anonymous    /web/session/get_session_info
         | ...    json=${{{"jsonrpc": "2.0", "method": "call", "params": {}}}}
-        | Should Be Equal    ${patch.json()}[error][data][name]    odoo.http.SessionExpiredException
+        | Should End With    ${patch.json()}[error][data][name]    .SessionExpiredException
         """
         return self._request_on_session("patch", alias, url, expected_status, msg, data=data, json=json, **kwargs)
 

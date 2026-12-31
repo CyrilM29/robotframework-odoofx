@@ -34,6 +34,13 @@ _ROW_KIND = f"(row) => {{ const kind = {_KIND}; return kind === undefined ? null
 _LINE_CELLS = ("(field) => [...field.querySelectorAll('tr.o_data_row')].map((row) => { "
                f"const kind = {_KIND}; const line = {{}}; "
                "for (const cell of row.querySelectorAll('td[name]')) { "
+               # Odoo 20 merges several fields in one cell (product_and_description, sol_qty): each is read under
+               # its own name, a cell without such parts under its own as before.
+               f"const parts = [...cell.querySelectorAll('{wc.LINE_CELL_FIELD}')]; "
+               "for (const part of parts) { "
+               "const input = part.querySelector('input:not([type=hidden]), textarea'); "
+               "line[part.getAttribute('data-field-name')] = ((input || {}).value || part.textContent).trim(); } "
+               "if (parts.length) { continue; } "
                f"const label = kind && kind !== 'false' && cell.querySelector('{wc.LINE_LABEL}'); "
                "const input = cell.querySelector('input:not([type=hidden]), textarea'); "
                f"line[label ? '{wc.LINE_LABEL_FIELD}' : cell.getAttribute('name')] = "
@@ -160,8 +167,11 @@ class OdooWebLineKeywords:
         fires on leaving a field, never by Tab, which on the last cell of the
         last line adds a line. The text of a section or a note is its
         ``name``: Odoo 19 shows no ``name`` field on such a line and types it
-        in the product cell, which this keyword fills then. The value is read
-        back on the line at once.
+        in the product cell, which this keyword fills then. A field the list
+        hides as an optional column (the product on Odoo 20) is shown first,
+        by the list's own column menu, and stays shown until the browser
+        closes, for the next records too: Odoo 20 then marks no field of a
+        line left empty. The value is read back on the line at once.
 
         Example:
         | `Fill Odoo Web Line Field`    order_line    product_template_id    ${product_id}
@@ -173,6 +183,8 @@ class OdooWebLineKeywords:
         if self._browser("Get Element Count", edited) != 1:
             raise OdooRpcError(f"No line of field {field} is in edition: add one with Add Odoo Web Line")
         widget = f'{edited} .o_field_widget[name="{wc.require_field_name(line_field)}"]'
+        if self._browser("Get Element Count", widget) != 1:
+            self._show_optional_column(self._single_widget(field), line_field, widget)
         if self._browser("Get Element Count", widget) == 1:
             self._fill_widget(widget, self._line_relation(field)["relation"], line_field, value, in_line=True)
             return
@@ -181,6 +193,20 @@ class OdooWebLineKeywords:
                 or self._browser("Get Element Count", label) != 1):
             raise OdooRpcError(f"The line of {field} in edition shows no field {line_field}")
         self._type_text(label, line_field, str(value), in_line=True)
+
+    def _show_optional_column(self, list_widget: str, line_field: str, shown_widget: str) -> None:
+        """Tick the optional column of ``line_field`` when the list hides it (the product, on Odoo 20)."""
+        toggle = f"{list_widget} {wc.OPTIONAL_COLUMNS_TOGGLE}"
+        box = wc.optional_column_checkbox(line_field)
+        if self._browser("Get Element Count", toggle) != 1:
+            return
+        self._browser("Click", toggle)
+        self._browser("Wait For Elements State", wc.OPTIONAL_COLUMNS_MENU, "visible")
+        offered = self._browser("Get Element Count", box) == 1 and not self._browser("Get Checkbox State", box)
+        if offered:
+            self._browser("Check Checkbox", box)
+            self._browser("Wait For Elements State", shown_widget, "attached")
+        self._browser("Click", toggle)
 
     @keyword("Get Odoo Web Lines")
     def get_odoo_web_lines(self, field: str) -> list:
@@ -253,7 +279,7 @@ class OdooWebLineKeywords:
         Waits until the list shows one line less and returns how many it
         shows. Nothing is written before `Save Odoo Web Record`, which then
         deletes the line in the database. A line without delete button is
-        refused: on Odoo 19 a section has none, its menu deletes it with all
+        refused: from Odoo 19 a section has none, its menu deletes it with all
         its lines.
 
         Example:

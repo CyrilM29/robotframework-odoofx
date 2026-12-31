@@ -15,16 +15,54 @@ nothing; its dialog's model is kept for the dialog keywords.
 A button whose view declares ``confirm`` makes Odoo ask a question in a
 dialog of its own before any call (the cancel button of an order on Odoo 19):
 it is pressed only when the caller accepts that question.
+
+The box of smart buttons (the invoices of an order) shows what it has room for:
+its last button opens a menu that holds the others, where a button is looked for
+when the form shows none of that name.
 """
 
 import json
+import re
 from typing import Any, Optional
 from xml.etree import ElementTree
 
+from robot.api import logger
 from robot.api.deco import keyword
 
 from . import web_client as wc
 from .rpc import OdooRpcError, compact
+
+
+# The header of the form, then its box of smart buttons (o-form-buttonbox alone from Odoo 19 on). What the box has no
+# room for goes to the menu of its last button, drawn outside the view from Odoo 19 on.
+FORM_BUTTONS = f"{wc.ACTION} :is(.o_form_statusbar, .o_statusbar_buttons, .o-form-buttonbox) button"
+MORE_BUTTONS = f"css={wc.ACTION} .o-form-buttonbox .o_button_more >> visible=true"
+MORE_MENU = ".o_dropdown_more"
+SHOWN_NAMES = ("() => [...document.querySelectorAll(" + json.dumps(f"{FORM_BUTTONS}[name], {MORE_MENU} button[name]")
+               + ")].filter((button) => button.offsetParent).map((button) => button.name)")
+
+
+def form_button(*names: str, within: str = FORM_BUTTONS) -> str:
+    """A button of the form's header or button box, by its technical name (``action_confirm``), or by one of those it
+    may carry."""
+    for name in names:
+        if not re.match(r"^[A-Za-z0-9_.]+$", str(name)):
+            raise OdooRpcError(f"Expected the technical name of a button such as action_confirm, got {name!r}")
+    carried = ", ".join(f'[name="{name}"]' for name in names)
+    return f"{within}{carried}" if len(names) == 1 else f"{within}:is({carried})"
+
+
+def called_record(response: Any) -> Optional[int]:
+    """The record a button called its method on, read in the request the browser sent: the address may already show
+    what the button opened."""
+    request = response.get("request") if isinstance(response, dict) else None
+    sent = request.get("postData") if isinstance(request, dict) else None
+    try:
+        sent = json.loads(sent) if isinstance(sent, str) else sent
+        called = sent["params"]["args"][0]
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
+    return called[0] if isinstance(called, list) and len(called) == 1 and isinstance(called[0], int) else None
 
 
 def _error_body(response: Any) -> dict:
@@ -75,15 +113,34 @@ def button_confirmation(arch: str, name: str) -> Optional[str]:
 class OdooWebButtonKeywords:
     """Form buttons in the web channel of `OdooFxLibrary`, mixed into it."""
 
-    def _single_button(self, selector: str, name: str, kind: str) -> str:
-        button = f"css={selector} >> visible=true"
+    def _single_button(self, name: str, kind: str, *carried: str) -> str:
+        carried = carried or (name,)
+        button = f"css={form_button(*carried)} >> visible=true"
         shown = self._browser("Get Element Count", button)
+        in_menu = not shown and bool(self._browser("Get Element Count", MORE_BUTTONS))
+        if in_menu:
+            self._browser("Click", MORE_BUTTONS)
+            self._browser("Wait For Elements State", f"css={MORE_MENU}", "visible")
+            button = f"css={form_button(*carried, within=f'{MORE_MENU} button')} >> visible=true"
+            shown = self._browser("Get Element Count", button)
         if shown != 1:
-            raise OdooRpcError(f"The form shows {shown} buttons named {name}, expected one")
+            names = ", ".join(sorted(set(self._browser("Evaluate JavaScript", None, SHOWN_NAMES) or [])))
+            if in_menu:
+                self._close_the_more_menu()
+            raise OdooRpcError(f"The form shows {shown} buttons named {name}, expected one. Those it shows: "
+                               f"{names or 'none'} (a number is an action: name it by its external id)")
         found = self._optional_attribute(button, "type")
         if found != kind:
             raise OdooRpcError(f"Button {name} is of type {found!r}: only a button of type {kind!r} is pressed here")
         return button
+
+    def _close_the_more_menu(self) -> None:
+        # Odoo 16 draws it in the box itself: still closing, it would lend its buttons to the next search.
+        try:
+            self._browser("Click", MORE_BUTTONS)
+            self._browser("Wait For Elements State", f"css={MORE_MENU}", "detached")
+        except Exception as unclosed:
+            logger.info(f"The menu of the last button could not be closed: {unclosed}")
 
     def _window_action(self, xmlid: str) -> dict:
         module, _, name = wc.require_xmlid(xmlid).partition(".")
@@ -103,7 +160,8 @@ class OdooWebButtonKeywords:
             raise OdooRpcError(f"The form holds unsaved changes that Odoo would save before opening {xmlid}: "
                                "call Save Odoo Web Record or Discard Odoo Web Changes first")
         action = self._window_action(xmlid)
-        button = self._single_button(wc.form_button(str(action["id"])), xmlid, "action")
+        # Odoo 19 draws some with the external id itself where the others carry the number of their action.
+        button = self._single_button(xmlid, "action", str(action["id"]), xmlid)
         in_dialog = action["target"] == "new"
         if not in_dialog:
             self._mark_current_view()
@@ -146,7 +204,15 @@ class OdooWebButtonKeywords:
         dialog, whose model the dialog keywords then use (`Fill Odoo Web Dialog
         Field`), or instead of the view shown.
 
-        Returns ``record_id``, ``dialog`` (``True`` when a dialog opened, a
+        A smart button (the invoices of an order, ``action_view_invoice``) is
+        pressed the same way, one its box has no room for in the menu of the
+        box. When it opens a view instead of the form, that view is awaited:
+        read it with `Get Odoo Web View`. It calls a method too, so it needs
+        ``allow_write`` even when that method only reads. A button the form does
+        not show is refused with the names of those it shows.
+
+        Returns ``record_id`` (the record of the button, not the one it opens),
+        ``dialog`` (``True`` when a dialog opened, a
         wizard), ``dialog_model`` (the model of that wizard, ``None`` without
         one) and ``question`` (the question Odoo asked and ``confirm``
         accepted, ``None`` when the button asks none).
@@ -167,13 +233,15 @@ class OdooWebButtonKeywords:
         if "." in str(name):
             return self._open_action_button(name)
         record_id = self._require_form()
-        button = self._single_button(wc.form_button(name), name, "object")
         question = button_confirmation(self._form_view_arch(), name)
         if question and not confirm:
             raise OdooRpcError(f"Button {name} has Odoo ask {question!r} first: nothing was pressed, accept the "
                                "question with confirm=${TRUE}")
+        self._require_web_writes("Click Odoo Web Form Button")
+        button = self._single_button(name, "object")
         entry = self._journal_web_write("Click Odoo Web Form Button", "call", name,
                                         self.get_odoo_web_view()["model"], record_id)
+        self._mark_current_view()
         try:
             if question:
                 # Odoo calls nothing before its question is accepted: the answer is awaited from then on.
@@ -189,22 +257,31 @@ class OdooWebButtonKeywords:
             self._settle(entry, "unknown", f"{type(exc).__name__}: {compact(exc)}")
             raise
         refusal = _error_of(response)
+        action = wc.action_of(response)
+        opened = bool(action) and action["type"] == "ir.actions.act_window" and action.get("target") != "new"
+        if not opened:
+            self._unmark_current_view()
         if refusal:
             self._settle(entry, "failed", refusal, error_class_of(response))
             raise OdooRpcError(f"Odoo refused {name}: {refusal}")
         try:
             self._browser("Wait For Function", wc.BUTTONS_SETTLED)
-            self._browser("Wait For Elements State",
-                          f"css={wc.FORM_STATE}.o_form_saved, {wc.ERROR_DIALOG} >> nth=0", "visible")
+            if opened:
+                self._wait_for_new_view()
+            else:
+                self._browser("Wait For Elements State",
+                              f"css={wc.FORM_STATE}.o_form_saved, {wc.ERROR_DIALOG} >> nth=0", "visible")
         except Exception as exc:
-            self._settle(entry, "unknown", f"answered, but no saved form nor dialog showed: {compact(exc)}")
+            awaited = "the view it opens did not show" if opened else "no saved form nor dialog showed"
+            self._settle(entry, "unknown", f"answered, but {awaited}: {compact(exc)}")
             raise
-        saved_id = wc.parse_web_location(self._browser("Get Url"))["record_id"]
+        saved_id = record_id or called_record(response)
+        if saved_id is None and not opened:
+            saved_id = wc.parse_web_location(self._browser("Get Url"))["record_id"]
         entry["ids"] = [saved_id] if saved_id is not None else entry["ids"]
         self._settle(entry, "done")
         self._web_filled = set()
         dialog = bool(self._browser("Get Element Count", wc.ERROR_DIALOG))
-        action = wc.action_of(response)
         dialog_model = None
         if dialog and action and action.get("target") == "new":
             dialog_model = action.get("res_model")

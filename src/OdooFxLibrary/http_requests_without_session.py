@@ -49,7 +49,7 @@ class OdooHttpSessionLessRequestKeywords:
         Example:
         | ${posted}=    `POST`    http://127.0.0.1:8016/web/session/get_session_info
         | ...    json=${{{"jsonrpc": "2.0", "method": "call", "params": {}}}}
-        | Should Be Equal    ${posted.json()}[error][data][name]    odoo.http.SessionExpiredException
+        | Should End With    ${posted.json()}[error][data][name]    .SessionExpiredException
         """
         return self._request_without_session("post", url, expected_status, msg, data=data, json=json, **kwargs)
 

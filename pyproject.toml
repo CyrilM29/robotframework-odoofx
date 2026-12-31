@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "robotframework-odoofx"
-version = "0.3.0"
+version = "0.3.1"
 description = "ODOOFX: Robot Framework library for testing Odoo through its web client (Browser library) and its external API (XML-RPC up to Odoo 18, JSON-2 from Odoo 19), with opt-in journaled writes."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -52,6 +52,7 @@ Homepage = "https://github.com/CyrilM29/robotframework-odoofx"
 Documentation = "https://cyrilm29.github.io/robotframework-odoofx/"
 Repository = "https://github.com/CyrilM29/robotframework-odoofx"
 "Issue Tracker" = "https://github.com/CyrilM29/robotframework-odoofx/issues"
+"Project page" = "https://www.aicabra.com/odoofx-en.html"
 
 [tool.setuptools]
 package-dir = { "" = "src" }

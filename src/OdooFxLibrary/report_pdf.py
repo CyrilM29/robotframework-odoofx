@@ -7,7 +7,7 @@ settings. The API key alone does not open the route (Odoo answers 303 to the
 login page, measured on Odoo 19); a web session opened by `Create Odoo Http
 Session` does. A report whose action has ``attachment`` set makes Odoo save
 the PDF as an attachment when it prints it: a write behind the caller's back,
-refused unless the caller accepts it.
+refused unless the caller accepts it, then journaled like any other write.
 """
 
 from typing import Union
@@ -16,7 +16,7 @@ from robot.api import logger
 from robot.api.deco import keyword
 
 from .pdf_text import PDF_HEADER, extract_pdf_text, format_odoo_amount, normalize_pdf_text
-from .rpc import OdooRpcError, TIMEOUT
+from .rpc import ANSWER_TIMEOUT, OdooRpcError
 
 REPORT_MODEL = "ir.actions.report"
 REPORT_FIELDS = ["report_name", "model", "report_type", "attachment", "attachment_use"]
@@ -24,15 +24,20 @@ PDF_CONTENT_TYPE = "application/pdf"
 EXCERPT_LENGTH = 300
 
 
-def report_route(report_name: str, record_ids: Union[int, str, list]) -> str:
-    """``/report/pdf/<report_name>/<ids>``, the ids joined by commas."""
+def report_ids(record_ids: Union[int, str, list]) -> list:
+    """The ids to print: one id, a list, or ids joined by commas."""
     if isinstance(record_ids, (list, tuple)):
         ids = [int(record_id) for record_id in record_ids]
     else:
         ids = [int(part) for part in str(record_ids).split(",") if part.strip()]
     if not ids:
         raise OdooRpcError("No record to print: give one id or a list of ids")
-    return f"/report/pdf/{report_name}/{','.join(str(record_id) for record_id in ids)}"
+    return ids
+
+
+def report_route(report_name: str, record_ids: Union[int, str, list]) -> str:
+    """``/report/pdf/<report_name>/<ids>``, the ids joined by commas."""
+    return f"/report/pdf/{report_name}/{','.join(str(record_id) for record_id in report_ids(record_ids))}"
 
 
 def judged_pdf(status: int, content_type: str, location: str, body: bytes, route: str) -> bytes:
@@ -67,6 +72,24 @@ class OdooReportPdfKeywords:
             raise OdooRpcError(f"No report action named {report_name!r} on this database")
         return found[0]
 
+    def _plan_report_print(self, report_name: str, action: dict, record_ids: Union[int, str, list],
+                           route: str) -> dict:
+        entry = {"seq": len(self._journal) + 1, "phase": "planned", "operation": "print", "channel": "http",
+                 "route": route, "database": self._require_channel_info().get("database"),
+                 "model": action.get("model"), "method": report_name, "ids": report_ids(record_ids), "fields": []}
+        self._journal.append(entry)
+        logger.info(f"write {entry['seq']} planned: print {report_name} {entry['ids']}, Odoo saves its attachment")
+        return entry
+
+    @staticmethod
+    def _settle_report_print(entry: Union[dict, None], phase: str, error: str = "") -> None:
+        if entry is None:
+            return
+        entry["phase"] = phase
+        if error:
+            entry["error"] = error
+        logger.info(f"write {entry['seq']} {phase}{': ' + error if error else ''}")
+
     @keyword("Get Odoo Report Pdf")
     def get_odoo_report_pdf(self, report_name: str, record_ids: Union[int, str, list], alias: str,
                             allow_attachment: bool = False) -> bytes:
@@ -80,7 +103,12 @@ class OdooReportPdfKeywords:
         report that is not ``qweb-pdf``, or an action whose ``attachment`` is set
         (Odoo would save the PDF as an attachment while printing it) is refused
         before any request; ``allow_attachment=${TRUE}`` accepts that save, on a
-        connection opened with ``allow_write=${TRUE}``. The route is called
+        connection opened with ``allow_write=${TRUE}``, and journals it as a
+        write (`Get Odoo Write Journal`: operation ``print``, channel ``http``,
+        the route): ``planned`` before the request, then ``done`` when Odoo
+        answered the PDF (it saved its attachment or found it saved),
+        ``failed`` when it answered anything else, ``unknown`` when the request
+        may have reached it without an answer. The route is called
         without following a redirect and fails naming what Odoo answered: a
         redirect (the session is not logged in), another status (a 500 for an
         unknown record), a type other than ``application/pdf``, or a content
@@ -107,9 +135,19 @@ class OdooReportPdfKeywords:
                     "opened with allow_write=${TRUE}")
         route = report_route(report_name, record_ids)
         session = self._http_session(alias)
-        reply = session.get(f"{session.url}{route}", allow_redirects=False, timeout=TIMEOUT)
-        pdf = judged_pdf(reply.status_code, reply.headers.get("Content-Type", ""),
-                         reply.headers.get("Location", ""), reply.content, route)
+        entry = self._plan_report_print(report_name, action, record_ids, route) if action.get("attachment") else None
+        try:
+            reply = session.get(f"{session.url}{route}", allow_redirects=False, timeout=ANSWER_TIMEOUT)
+        except Exception as exc:  # noqa: BLE001 - the request may have reached Odoo: its effect is unknown, named
+            self._settle_report_print(entry, "unknown", f"{type(exc).__name__}: {exc}")
+            raise
+        try:
+            pdf = judged_pdf(reply.status_code, reply.headers.get("Content-Type", ""),
+                             reply.headers.get("Location", ""), reply.content, route)
+        except AssertionError as exc:
+            self._settle_report_print(entry, "failed", str(exc))
+            raise
+        self._settle_report_print(entry, "done")
         logger.info(f"{route}: a PDF of {len(pdf)} bytes on session {alias}"
                     + (", attachment accepted" if action.get("attachment") else ""))
         return pdf

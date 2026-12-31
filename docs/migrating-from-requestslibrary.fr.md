@@ -60,9 +60,9 @@ Importer OdooFxLibrary seule.
 
 ## La garde d'écriture HTTP
 
-Une requête qui écrit sur Odoo par ses routes RPC (`/web/dataset/call_kw`, `call_button`, `resequence`, un
-formulaire website, `/jsonrpc` du service `object`, `/xmlrpc/2/object`, JSON-2) est une écriture quel que soit
-son verbe HTTP : Odoo exécute un appel de `call_kw` par POST, PUT, PATCH, DELETE, GET, OPTIONS et HEAD. Une telle
+Une requête qui écrit sur Odoo par ses routes RPC (`/web/dataset/call_kw`, `call_button`, `resequence`,
+`/web/dataset/call`, un formulaire website, `/jsonrpc` du service `object`, `/xmlrpc/2/object`, JSON-2), y compris
+derrière le code de langue du site (`/fr/web/dataset/call_kw`), est une écriture quel que soit son verbe HTTP : Odoo exécute un appel de `call_kw` par POST, PUT, PATCH, DELETE, GET, OPTIONS et HEAD. Une telle
 requête est refusée avant l'envoi tant que `Connect To Odoo` n'a pas prouvé cette cible, par la même origine et,
 quand l'appel en nomme une, la même base, et ne l'a pas ouverte avec `allow_write=${TRUE}` :
 
@@ -74,10 +74,13 @@ Les refus sont nommés (`Not connected`, `not the proven target`, `is not the pr
 `Writes are off`). Une écriture acceptée entre dans `Get Odoo Write Journal` (canal `http`), part une seule
 fois, sans reprise ni redirection suivie, et son issue se lit dans la réponse ; un statut de passerelle (502,
 503, 504) la laisse `unknown`, à réconcilier par une lecture, jamais par un nouvel envoi. Une écriture par HEAD,
-le service `db` (sauf `list`) et le gestionnaire de bases ne partent jamais. Les lectures, les connexions, les
-pages, les rapports et les autres API gardent le comportement de RequestsLibrary. La garde est un filet contre
-l'accident (mauvaise cible, écriture oubliée, double envoi), pas une frontière de sécurité : les droits d'accès
-d'Odoo restent le contrôle côté serveur.
+le service `db` (sauf `list`) et le gestionnaire de bases (sauf `list`, `manager` et `selector`) ne partent
+jamais. Les lectures, les connexions, les pages, les rapports et les autres API gardent le comportement de
+RequestsLibrary, à une exception près : l'adresse nue `/jsonrpc` est toujours lue comme la route d'Odoo, donc un
+appel à une autre API JSON-RPC servie là est traité comme une écriture (refusé sauf si la connexion est ouverte en
+écriture sur cette adresse) ; derrière un premier segment (`/v1/jsonrpc`), un message qui ne nomme aucun `service`,
+comme le font ceux d'Odoo, est laissé libre. La garde est un filet contre l'accident (mauvaise cible, écriture
+oubliée, double envoi), pas une frontière de sécurité : les droits d'accès d'Odoo restent le contrôle côté serveur.
 
 ## Ce qu'Odoo fait et qu'une suite doit savoir
 
@@ -85,10 +88,10 @@ d'Odoo restent le contrôle côté serveur.
   contrôle du statut ne la voit pas. `Create Odoo Http Session` juge le corps et prouve la session qu'il ouvre.
 - Une route protégée lue en anonyme répond 200 avec la page de connexion quand la redirection est suivie.
 - Un verbe qu'une route web ne déclare pas est refusé en 400 ; une route JSON lit le corps quel que soit le
-  verbe, et refuse un appel sans corps JSON en 400 sur Odoo 16 et en 415 sur Odoo 19.
+  verbe, et refuse un appel sans corps JSON en 400 sur Odoo 16 et en 415 sur Odoo 19 et 20.
 - Une requête OPTIONS redirigée par un 303 finit en GET ; HEAD ne suit pas une redirection.
 - Odoo pose un cookie `session_id` anonyme sur chaque réponse HTML.
-- Odoo ne lance aucun défi HTTP Digest : une session Digest l'atteint sans s'authentifier. JSON-2 (Odoo 19)
+- Odoo ne lance aucun défi HTTP Digest : une session Digest l'atteint sans s'authentifier. JSON-2 (Odoo 19 et 20)
   répond à une requête sans sa clé par 401 et `WWW-Authenticate: Bearer`, auquel une session Digest ne répond
   pas.
 

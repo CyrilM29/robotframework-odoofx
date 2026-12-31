@@ -12,16 +12,22 @@ import xmlrpc.client
 from collections.abc import Mapping
 from datetime import timezone
 from email.utils import parsedate_to_datetime
+from itertools import dropwhile
 from typing import Any, Optional
 
 import requests
 
 TIMEOUT = 30
+# To reach the server, then to await its answer: a long action is work in progress, and Odoo stops a request itself
+# after 120 s (limit_time_real, by default).
+ANSWER_TIMEOUT = (TIMEOUT, 130)
 ERROR_LIMIT = 300
 JSON2_FIRST_SERIES = 19
 GATEWAY_ERRORS = (502, 503, 504)
 NONE_RESULT = "cannot marshal None"
 CHANNELS = ("auto", "xmlrpc", "json2")
+# Read methods of a recordset, not of the model: over XML-RPC Odoo takes their ids first, an empty list for none.
+RECORDSET_READS = frozenset({"has_access", "web_read"})
 
 
 class OdooRpcError(RuntimeError):
@@ -37,13 +43,16 @@ class OdooRpcError(RuntimeError):
 
 
 def compact(text: object, limit: int = ERROR_LIMIT) -> str:
-    """The last non-empty line of a server message, cut to ``limit`` characters.
+    """A server message on one line, cut to ``limit`` characters.
 
-    Odoo answers an error with a whole Python traceback whose useful part is
-    its last line."""
-    lines = [line.strip() for line in str(text).strip().splitlines() if line.strip()]
-    last = lines[-1] if lines else ""
-    return last if len(last) <= limit else last[:limit] + "..."
+    Of a Python traceback only the exception that ended it is kept, with every line of its message: Odoo says in the
+    first one what it refuses, and may add a note after it."""
+    before, traceback, said = str(text).rpartition("Traceback (most recent call last):")
+    lines = [line for line in said.splitlines() if line.strip()]
+    if traceback:
+        lines = list(dropwhile(lambda line: line[0].isspace(), lines)) or lines[-1:]
+    message = " ".join(line.strip() for line in lines)
+    return message if len(message) <= limit else message[:limit] + "..."
 
 
 def series_of(server_version: str) -> int:
@@ -141,6 +150,28 @@ def _send_once(base):
 def _write_proxy(url: str) -> xmlrpc.client.ServerProxy:
     base = xmlrpc.client.SafeTransport if url.startswith("https") else xmlrpc.client.Transport
     return xmlrpc.client.ServerProxy(url, transport=_send_once(base), allow_none=True)
+
+
+def json2_headers(database: str, api_key: str) -> dict:
+    """The headers of a JSON-2 request. A key no header can carry is refused here, unnamed: requests would quote it
+    in clear in its own error."""
+    if not api_key.isascii() or not api_key.isprintable() or " " in api_key:
+        raise OdooRpcError("The API key holds a space, a line break or a character outside ASCII, which no Odoo key "
+                           "does: a key read from a file keeps the line break that ends it")
+    headers = {"Authorization": f"Bearer {api_key}"}
+    if database:
+        headers["X-Odoo-Database"] = database
+    return headers
+
+
+def json2_error_text(reply: requests.Response) -> str:
+    try:
+        body = reply.json()
+        message = compact(body.get("message") or reply.reason)
+        name = body.get("name")
+        return f"{name}: {message}" if name else message
+    except (ValueError, AttributeError):
+        return compact(reply.reason or reply.text)
 
 
 class _Channel:
@@ -241,10 +272,11 @@ class XmlRpcChannel(_Channel):
 
     def call_model(self, model: str, method: str, kwargs: Optional[dict] = None,
                    context: Optional[dict] = None, write: bool = False) -> Any:
-        # No positional argument at all: a list of ids would land on the method's
+        # No positional argument for a model method: a list of ids would land on its
         # first parameter (name_search received it as its name).
-        return self._call(model, method, [], {**(kwargs or {}), "context": self._context(context)},
-                          write=write)
+        named = dict(kwargs or {})
+        args = [named.pop("ids", [])] if method in RECORDSET_READS else []
+        return self._call(model, method, args, {**named, "context": self._context(context)}, write=write)
 
     def close(self) -> None:
         self._object("close")()
@@ -263,10 +295,9 @@ class Json2Channel(_Channel):
         self.session_context = {}
         self._url = url
         self._database = database
+        self.api_key = api_key
         self._session = requests.Session()
-        self._session.headers["Authorization"] = f"Bearer {api_key}"
-        if database:
-            self._session.headers["X-Odoo-Database"] = database
+        self._session.headers.update(json2_headers(database, api_key))
         self.uid = self._call("res.users", "context_get", {}).get("uid")
 
     def __repr__(self) -> str:
@@ -275,25 +306,15 @@ class Json2Channel(_Channel):
     def _call(self, model: str, method: str, payload: dict) -> Any:
         try:
             reply = self._session.post(
-                f"{self._url}/json/2/{model}/{method}", json=plain(payload), timeout=TIMEOUT)
+                f"{self._url}/json/2/{model}/{method}", json=plain(payload), timeout=ANSWER_TIMEOUT)
         except requests.RequestException as exc:
             raise OdooRpcError(f"{model}.{method} unreachable: {compact(exc)}",
                                unknown_outcome=True) from None
         if reply.status_code != 200:
             raise OdooRpcError(
-                f"{model}.{method} answered HTTP {reply.status_code}: {self._message(reply)}",
+                f"{model}.{method} answered HTTP {reply.status_code}: {json2_error_text(reply)}",
                 unknown_outcome=reply.status_code in GATEWAY_ERRORS)
         return reply.json()
-
-    @staticmethod
-    def _message(reply: requests.Response) -> str:
-        try:
-            body = reply.json()
-            message = compact(body.get("message") or reply.reason)
-            name = body.get("name")
-            return f"{name}: {message}" if name else message
-        except (ValueError, AttributeError):
-            return compact(reply.reason or reply.text)
 
     def search_count(self, model: str, domain: list, context: Optional[dict] = None,
                      session: bool = True) -> int:

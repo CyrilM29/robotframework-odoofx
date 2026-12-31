@@ -4,8 +4,8 @@ Writes are off unless the connection was opened with ``allow_write=${TRUE}``.
 Each write is journaled before it is sent (``planned``), then settled
 (``done``, ``failed``) or left ``unknown`` when the request may have reached
 the server without an answer: such a write is read back and reconciled, never
-sent again. The journal holds field names and ids, never values; the HTTP and
-web keywords append to the same journal.
+sent again. The journal holds field names and ids, never values; the HTTP, web
+and report keywords append to the same journal.
 """
 
 from typing import Any, Callable, Union
@@ -23,8 +23,10 @@ class OdooRecordWriteKeywords:
                          act: Callable[[Any], Any], method: str = "") -> Any:
         channel = self._require_channel()
         if not self._info["allow_write"]:
-            raise OdooRpcError(
-                f"Writes are off: {operation} on {model} refused, connect with allow_write=${{TRUE}}")
+            reason, remedy = "", "connect with allow_write=${TRUE}"
+            if method:
+                reason, remedy = f"{method} is not known as a read method: ", f"{remedy} if it must write"
+            raise OdooRpcError(f"Writes are off: {operation} on {model} refused, {reason}{remedy}")
         entry = {"seq": len(self._journal) + 1, "phase": "planned", "operation": operation,
                  "database": self._info["database"], "model": model, "method": method,
                  "ids": list(ids), "fields": sorted(fields)}
@@ -128,7 +130,9 @@ class OdooRecordWriteKeywords:
         Each entry has ``seq``, ``phase`` (``planned``, ``done``, ``failed``,
         ``unknown``), ``operation``, ``database``, ``model``, ``method``,
         ``ids`` and the field names written, never their values; a write the
-        HTTP keywords sent also has ``channel`` ``http`` and its ``route``. A ``planned``
+        HTTP keywords sent also has ``channel`` ``http`` and its ``route``, and a
+        report printed with ``allow_attachment`` is a ``print`` of that channel
+        (`Get Odoo Report Pdf`: Odoo saves the PDF as an attachment). A ``planned``
         or ``unknown`` entry is reconciled by reading the record, never sent
         again. The journal is that of the whole process: take the last ``seq``
         before a test (``${since}``) to judge only what the test wrote.

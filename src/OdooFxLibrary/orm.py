@@ -17,8 +17,9 @@ FIELD_ATTRIBUTES = ("type", "string", "required", "readonly", "relation", "relat
 RELATIONAL_TYPES = ("many2one", "one2many", "many2many")
 # Model methods that only read: callable without allow_write and never journaled.
 READ_MODEL_METHODS = frozenset({
-    "check_access_rights", "default_get", "fields_get", "get_views", "has_access",
+    "check_access_rights", "default_get", "fields_get", "formatted_read_group", "get_views", "has_access",
     "name_search", "read_group", "search", "search_count", "search_read",
+    "web_read", "web_read_group", "web_search_read",
 })
 MODULE_INSTALLED = "installed"
 
@@ -36,7 +37,9 @@ class OdooOrmKeywords:
 
     @keyword("Get Odoo Model Fields")
     def get_odoo_model_fields(self, model: str, attributes: Optional[list] = None) -> dict:
-        """Return ``{field name: definition}`` for every field of ``model``.
+        """Return ``{field name: definition}`` for every field of ``model`` the connected user may read.
+
+        A field reserved to a group the user is not in is left out, without a word from Odoo.
 
         Each definition holds the ``attributes`` asked for, by default ``type``,
         ``string`` (the label, in the connection's language: never assert on
@@ -70,7 +73,7 @@ class OdooOrmKeywords:
         Odoo 19): ask before relying on one.
 
         Example:
-        | ${exists}=    `Odoo Field Exists`    res.partner    mobile
+        | ${exists}=    `Odoo Field Exists`    res.partner    name
         | Should Be True    ${exists}
         """
         return field in self._require_channel().fields_get(model, ["type"])
@@ -80,7 +83,8 @@ class OdooOrmKeywords:
         """The relational fields of ``model``, sorted by name: ``field``, ``type``
         (``many2one``, ``one2many``, ``many2many``), ``relation`` (the model
         pointed at) and ``relation_field`` (the inverse field of a one2many,
-        ``None`` otherwise).
+        ``None`` otherwise). For one field you can name, `Get Odoo Field
+        Definition` answers at once, and fails by its name when it is missing.
 
         Example:
         | ${relations}=    `Get Odoo Model Relations`    res.partner
@@ -93,6 +97,9 @@ class OdooOrmKeywords:
     @keyword("Search Odoo Models")
     def search_odoo_models(self, pattern: str = "", limit: int = 0) -> list:
         """The models whose technical name contains ``pattern`` (all when empty), sorted by name.
+
+        As in any search of Odoo the case is ignored, ``_`` stands for any
+        character and ``%`` for any text: ``sale_order`` finds ``sale.order``.
 
         Each one gives ``model`` (``sale.order.line``), ``name`` (its label, in
         the connection's language) and ``transient`` (``True`` for a wizard).
@@ -142,10 +149,15 @@ class OdooOrmKeywords:
         Arguments go by name (``name=Azure Interior``), except ``context``, a
         dict that becomes the call's context. A read method (``name_search``,
         ``default_get``, ``fields_get``, ``get_views``, ``search``,
-        ``search_read``, ``search_count``, ``read_group``,
-        ``check_access_rights``, ``has_access``) runs on any connection; any
-        other method may write, so it needs ``allow_write`` and is journaled
-        like `Call Odoo Record Method`.
+        ``search_read``, ``search_count``, ``read_group`` and
+        ``formatted_read_group`` (their arguments change with the series:
+        `Get Odoo Record Groups` hides it), ``web_search_read``,
+        ``web_read_group``, ``web_read`` (Odoo 19 and 20, absent from 16;
+        its records go by name, ``ids=${ids}``), ``check_access_rights``
+        (Odoo 16 and 19, gone from 20), ``has_access`` (Odoo 19 and 20,
+        absent from 16)) runs on any connection; any other method may
+        write, so it needs ``allow_write`` and is journaled like
+        `Call Odoo Record Method`.
 
         Example:
         | ${azure_id}=    `Resolve Odoo External Id`    base.res_partner_12    res.partner

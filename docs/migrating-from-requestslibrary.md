@@ -61,8 +61,8 @@ Import OdooFxLibrary alone.
 ## The HTTP write guard
 
 A request that writes on Odoo through its RPC routes (`/web/dataset/call_kw`, `call_button`, `resequence`,
-a website form, `/jsonrpc` of the `object` service, `/xmlrpc/2/object`, JSON-2) is a write whatever its
-HTTP verb: Odoo runs a call of `call_kw` by POST, PUT, PATCH, DELETE, GET, OPTIONS and HEAD. Such a
+`/web/dataset/call`, a website form, `/jsonrpc` of the `object` service, `/xmlrpc/2/object`, JSON-2), also
+behind the language code of the website (`/fr/web/dataset/call_kw`), is a write whatever its HTTP verb: Odoo runs a call of `call_kw` by POST, PUT, PATCH, DELETE, GET, OPTIONS and HEAD. Such a
 request is refused before it is sent unless `Connect To Odoo` proved that target, by the same origin and,
 when the call names one, the same database, and opened it with `allow_write=${TRUE}`:
 
@@ -74,9 +74,13 @@ The refusals are named (`Not connected`, `not the proven target`, `is not the pr
 `Writes are off`). An accepted write enters `Get Odoo Write Journal` (channel `http`), is sent once, with no
 retry and no redirect followed, and its outcome is read in the answer; a gateway status (502, 503, 504)
 leaves it `unknown`, to reconcile by reading, never by sending it again. A write by HEAD, the database
-service (all but `list`) and the database manager are never sent. Reads, logins, pages, reports and other
-APIs keep RequestsLibrary's behaviour. The guard is a net against an accident (a wrong target, a forgotten
-write, a double send), not a security boundary: Odoo's access rights stay the control on the server.
+service (all but `list`) and the database manager (all but `list`, `manager` and `selector`) are never sent.
+Reads, logins, pages, reports and other APIs keep RequestsLibrary's behaviour, with one exception: the bare
+path `/jsonrpc` is always read as the route of Odoo, so a call to another JSON-RPC API served there is treated
+as a write (refused unless the connection is open to writes on that address); behind a first segment
+(`/v1/jsonrpc`), a message that names no `service`, as Odoo's do, is left alone. The guard is a net against an
+accident (a wrong target, a forgotten write, a double send), not a security boundary: Odoo's access rights stay
+the control on the server.
 
 ## What Odoo does that a suite must know
 
@@ -84,10 +88,10 @@ write, a double send), not a security boundary: Odoo's access rights stay the co
   check does not see it. `Create Odoo Http Session` judges the body and proves the session it opens.
 - A protected route read anonymously answers 200 with the login page when the redirect is followed.
 - A verb a web route does not declare is refused with 400; a JSON route reads the body whatever the verb,
-  and refuses a call without a JSON body with 400 on Odoo 16 and 415 on Odoo 19.
+  and refuses a call without a JSON body with 400 on Odoo 16 and 415 on Odoo 19 and 20.
 - An OPTIONS request redirected by a 303 ends as a GET; HEAD does not follow a redirect.
 - Odoo sets an anonymous `session_id` cookie on each HTML answer.
-- Odoo issues no HTTP Digest challenge: a Digest session reaches it without authenticating. JSON-2 (Odoo 19)
+- Odoo issues no HTTP Digest challenge: a Digest session reaches it without authenticating. JSON-2 (Odoo 19 and 20)
   answers a request without its key with 401 and `WWW-Authenticate: Bearer`, which a Digest session does not
   answer.
 

@@ -17,11 +17,15 @@ from robot.api import logger
 from robot.api.deco import keyword, library
 from robot.api.types import Secret
 
+from .credentials import credential_text
+from .html_text import OdooHtmlTextKeywords
 from .http_keywords import OdooHttpKeywords
 from .orm import OdooOrmKeywords
+from .record_groups import OdooRecordGroupKeywords
 from .record_writes import OdooRecordWriteKeywords
 from .report_pdf import OdooReportPdfKeywords
 from .session_context import OdooSessionContextKeywords
+from .tracked_values import OdooTrackedValueKeywords
 from .web_channel import OdooWebChannelKeywords
 from .rpc import (
     OdooRpcError, choose_channel, detect_version, open_channel, series_of, server_time,
@@ -31,20 +35,17 @@ QUOTATION_MODEL = "sale.order"
 GROUPS_RENAMED_SERIES = 19
 
 
-def _reveal(secret: Union[Secret, str]) -> str:
-    return secret.value if isinstance(secret, Secret) else str(secret)
-
-
 @library
 class OdooFxLibrary(OdooWebChannelKeywords, OdooOrmKeywords, OdooSessionContextKeywords,
-                    OdooHttpKeywords, OdooRecordWriteKeywords, OdooReportPdfKeywords):
+                    OdooHttpKeywords, OdooRecordWriteKeywords, OdooReportPdfKeywords, OdooHtmlTextKeywords,
+                    OdooTrackedValueKeywords, OdooRecordGroupKeywords):
     """Odoo test automation library for Robot Framework.
 
     *Connection.* `Connect To Odoo` proves the target (URL, database, version)
     before any other keyword works. The channel follows the server version:
-    JSON-2 with an API key from Odoo 19, XML-RPC with a password before. On
-    Odoo 19 a password only works with ``channel=xmlrpc``, which Odoo 19
-    deprecates (removal announced for Odoo 22).
+    JSON-2 with an API key from Odoo 19, XML-RPC with a password before. From
+    Odoo 19 a password only works with ``channel=xmlrpc``, deprecated there
+    (removal announced for Odoo 22).
 
     *Secrets.* Pass the password or API key as a Robot Framework ``Secret``
     variable (``-v PASSWORD:Secret:...``) or an environment variable, never a
@@ -77,29 +78,42 @@ class OdooFxLibrary(OdooWebChannelKeywords, OdooOrmKeywords, OdooSessionContextK
     *HTTP.* The session and request keywords of RequestsLibrary are absorbed,
     under their names and arguments (`Create Session`, `GET On Session`,
     `POST On Session`...), the secrets they recognize masked in the log; `Create Odoo Http
-    Session` opens an authenticated web session on the proven target.
+    Session` opens an authenticated web session on the proven target, `Create
+    Odoo Json2 Http Session` one on its JSON-2 API (Odoo 19 and later).
 
     *Web channel.* Built on the Browser library, which opens the page:
     `Log In To Odoo Web Client` proves the target through the web session,
     then the ``Odoo Web`` keywords navigate by external ids, read the view,
-    and fill, save or discard a form (`Fill Odoo Web Field`, `Save Odoo Web Record`).
+    and fill, save or discard a form (`Fill Odoo Web Field`, `Save Odoo Web Record`);
+    `Get Odoo Web Companies` and `Set Odoo Web Companies` work on the companies of
+    the screen, `Get Odoo Web Chatter Messages` and its neighbours on the chatter.
+
+    *Waits.* No web keyword waits a fixed time. A wait ends as soon as what it
+    awaits is there, goes on past the timeout of Browser (10 s by default)
+    while the page still works (it loads, Odoo awaits its server, the browser
+    is busy), and fails at that timeout when the page is at rest. After 120 s,
+    the time Odoo allows a request, it fails and says what the page was still
+    doing.
 
     *Reports.* `Get Odoo Report Pdf` reads the PDF Odoo prints by its report
     route, on a web session of `Create Odoo Http Session`; `Get Pdf Text` and
     `Pdf Should Contain` assert its normalized text (the extra
     ``robotframework-odoofx[pdf]``), `Get Odoo Formatted Amount` writes an
-    amount as Odoo does in a document of a language.
+    amount as Odoo does in a document of a language. `Get Html Text` reads the
+    text a browser shows of a page Odoo answered (a refused report, for one).
 
     *Structure.* `Get Odoo Model Fields`, `Get Odoo Model Relations`,
     `Search Odoo Models` and `Get Odoo Module State` read the database's
     structure; `Call Odoo Model Method` calls a method that needs no record.
+    `Get Odoo Tracked Values` reads the old and new values of the fields a
+    message of the chatter tracks, `Get Odoo Record Groups` groups records by a field.
 
     `Create New Quotation` is still a skeleton that does nothing but warn, so
     a suite that calls it proves nothing about it.
     """
 
     ROBOT_LIBRARY_SCOPE = "GLOBAL"
-    ROBOT_LIBRARY_VERSION = "0.3.0"
+    ROBOT_LIBRARY_VERSION = "0.3.1"
 
     def __init__(self):
         self._channel = None
@@ -109,6 +123,8 @@ class OdooFxLibrary(OdooWebChannelKeywords, OdooOrmKeywords, OdooSessionContextK
         self._web_filled = set()
         self._dialog_model = None
         self._dialog_filled = set()
+        self._chatter_dialog = None
+        self._pressing_chatter_dialog = False
 
     def _require_channel(self):
         if self._channel is None:
@@ -127,22 +143,23 @@ class OdooFxLibrary(OdooWebChannelKeywords, OdooOrmKeywords, OdooSessionContextK
         """Connect to an Odoo instance and prove the target.
 
         ``channel`` is ``auto`` (JSON-2 from Odoo 19, XML-RPC before),
-        ``xmlrpc`` or ``json2``. With JSON-2, ``password`` is the API key and
-        ``login`` is not used. ``allow_write`` opts in to the write keywords,
+        ``xmlrpc`` or ``json2``. With JSON-2, ``password`` is the API key (there
+        is no argument ``api_key``) and ``login`` is not used. ``allow_write`` opts in to the write keywords,
         and to the writes the HTTP keywords send to this target's RPC routes.
         ``expected_series`` (16, 19...) makes the connection fail, before any
-        login, when the server runs another major version. Returns the
-        connection info (url, database, server_version, series, channel, uid,
-        allow_write), never the secret.
+        login, when the server runs another major version. The connection open
+        before is closed first: after a refused attempt, whatever its cause,
+        a keyword that needs it answers ``Not connected``, no write leaves for
+        the former target. Returns the connection info (url, database,
+        server_version, series, channel, uid, allow_write), never the secret.
 
         Example:
         | ${info}=    `Connect To Odoo`    http://127.0.0.1:8016    odoo16    admin    ${PASSWORD}
         | ...    allow_write=${TRUE}    expected_series=16
         | Should Be Equal    ${info}[channel]    xmlrpc
         """
-        secret = _reveal(password)
-        if not secret:
-            raise OdooRpcError("Empty password or API key")
+        self.disconnect_from_odoo()
+        secret = credential_text(password)
         if not database:
             raise OdooRpcError("The database must be named explicitly")
         base = url.rstrip("/")
@@ -152,7 +169,6 @@ class OdooFxLibrary(OdooWebChannelKeywords, OdooOrmKeywords, OdooSessionContextK
             raise OdooRpcError(
                 f"Wrong target: {base} runs Odoo {server_version}, expected series {expected_series}")
         chosen = choose_channel(channel, series)
-        self.disconnect_from_odoo()
         try:
             self._channel = open_channel(base, database, login, secret, chosen)
         except OdooRpcError as exc:
@@ -363,7 +379,7 @@ class OdooFxLibrary(OdooWebChannelKeywords, OdooOrmKeywords, OdooSessionContextK
 
     def _user_in_group(self, user_id: int, group_external_id: str) -> bool:
         group_id = self.resolve_odoo_external_id(group_external_id, "res.groups")
-        field = "group_ids" if self._info["series"] >= GROUPS_RENAMED_SERIES else "groups_id"
+        field = "all_group_ids" if self._info["series"] >= GROUPS_RENAMED_SERIES else "groups_id"
         return bool(self._require_channel().search_count(
             "res.users", [["id", "=", user_id], [field, "in", [group_id]]]))
 
@@ -371,8 +387,8 @@ class OdooFxLibrary(OdooWebChannelKeywords, OdooOrmKeywords, OdooSessionContextK
     def odoo_user_should_be_in_group(self, user_id: int, group_external_id: str) -> None:
         """Fail unless the user belongs to the group named by its external id.
 
-        The field holding a user's groups is named after the server series
-        (``groups_id`` before Odoo 19, ``group_ids`` from 19).
+        A group another one gives the user counts too, on every series
+        (``groups_id`` holds it before Odoo 19, ``all_group_ids`` from 19).
 
         Example:
         | ${info}=    `Get Odoo Connection Info`
@@ -383,7 +399,7 @@ class OdooFxLibrary(OdooWebChannelKeywords, OdooOrmKeywords, OdooSessionContextK
 
     @keyword("Odoo User Should Not Be In Group")
     def odoo_user_should_not_be_in_group(self, user_id: int, group_external_id: str) -> None:
-        """Fail when the user belongs to the group named by its external id (a precondition).
+        """Fail when the user belongs to the group named by its external id, given or implied (a precondition).
 
         Example:
         | ${info}=    `Get Odoo Connection Info`

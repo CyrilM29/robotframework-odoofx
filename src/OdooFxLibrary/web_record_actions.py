@@ -23,15 +23,22 @@ from . import web_client as wc
 from .rpc import OdooRpcError, compact
 from .web_buttons import _error_of, error_class_of
 
-ACTIONS_MENU_TOGGLE = f"{wc.ACTION} .o_cp_action_menus button.dropdown-toggle:has(i.fa-cog)"
+# The toggle is told by its icon: a cog up to Odoo 19, three dots (a font keyed by data-icon) on Odoo 20.
+ACTIONS_MENU_TOGGLE = (f'{wc.ACTION} .o_cp_action_menus button.dropdown-toggle:has(:is(i.fa-cog, '
+                       'i[data-icon="more_vert"]))')
 # Odoo 19 opens the menu in the overlay, Odoo 16 inside the control panel.
 ACTIONS_MENU_ENTRIES = ":is(.o-overlay-container, .o_cp_action_menus) .o-dropdown--menu .o_menu_item"
-ENTRY_ICONS = {"archive": "oi-archive", "unarchive": "oi-unarchive", "delete": "fa-trash-o"}
+ENTRY_ICONS = {"archive": 'i.oi-archive, i[data-icon="archive"]',
+               "unarchive": 'i.oi-unarchive, i[data-icon="unarchive"]',
+               "delete": 'i.fa-trash-o, i[data-icon="delete"]'}
 METHODS = {"archive": "action_archive", "unarchive": "action_unarchive", "delete": "unlink"}
+# What the form calls under the same gesture: Odoo 20 deletes through web_unlink, where 16 and 19 call unlink.
+CALL_NAMES = {"unlink": ("unlink", "web_unlink")}
 # A box Odoo opens to ask a question (plans specs/recherche_archivage_web_odoo19.md and _odoo16.md): no form inside,
 # a footer with a primary button that accepts and a secondary one that refuses.
 CONFIRMATION = f"{wc.DIALOG_MESSAGE}:has(.modal-footer button.btn-secondary)"
-CONFIRMATION_ACCEPT = f"{CONFIRMATION} .modal-footer button.btn-primary"
+# Odoo 20 draws the accept button of a deletion in danger red, where 16 and 19 draw it primary.
+CONFIRMATION_ACCEPT = f"{CONFIRMATION} .modal-footer button:is(.btn-primary, .btn-danger)"
 CONFIRMATION_REFUSE = f"{CONFIRMATION} .modal-footer button.btn-secondary"
 _ASKED = "data-odoofx-asked"
 _MARK_ASKED = f"(element) => element.setAttribute('{_ASKED}', '1')"
@@ -75,6 +82,16 @@ def callback_entries(arch: str, readonly: dict, record_active: Optional[bool]) -
     if _allowed(root, "delete"):
         entries.append("delete")
     return entries
+
+
+def call_matcher(model: str, method: str) -> str:
+    """A response matcher for the call of ``method`` on ``model``, under every name the form gives it, told by the
+    route, never by a version."""
+    names = CALL_NAMES.get(method)
+    if not names:
+        return f"**/web/dataset/call_kw/{model}/{method}"
+    return (f"(response) => {json.dumps(list(names))}.some((method) => response.url()"
+            f".endsWith('/web/dataset/call_kw/{model}/' + method))")
 
 
 def reload_matcher(model: str) -> str:
@@ -144,7 +161,7 @@ class OdooWebRecordActionKeywords:
         self._browser("Wait For Elements State", f"css={ACTIONS_MENU_ENTRIES} >> nth=0", "visible")
         try:
             if self._browser("Get Element Count", f"{ACTIONS_MENU_ENTRIES} i"):
-                entry = f"{ACTIONS_MENU_ENTRIES}:has(i.{ENTRY_ICONS[gesture]})"
+                entry = f"{ACTIONS_MENU_ENTRIES}:has({ENTRY_ICONS[gesture]})"
                 if self._browser("Get Element Count", entry) != 1:
                     raise OdooRpcError(f"The Actions menu of {model} {record_id} offers no {gesture} entry")
                 return f"css={entry}"
@@ -174,7 +191,7 @@ class OdooWebRecordActionKeywords:
         the read of the record that follows it."""
         try:
             reread = self._browser("Promise To", "Wait For Response", reload_matcher(model)) if reload else None
-            promise = self._browser("Promise To", "Wait For Response", f"**/web/dataset/call_kw/{model}/{method}")
+            promise = self._browser("Promise To", "Wait For Response", call_matcher(model, method))
             self._browser("Click", click)
             return self._browser("Wait For", promise), reread
         except Exception as exc:
@@ -207,7 +224,7 @@ class OdooWebRecordActionKeywords:
         except Exception:
             raise OdooRpcError(f"Odoo asked no question after the {gesture} entry of {model} {record_id}: "
                                "nothing accepted, read the record before going on") from None
-        question = compact(self._browser("Get Text", f"css={CONFIRMATION} >> css=.modal-body"))
+        question = " ".join(self._browser("Get Text", f"css={CONFIRMATION} >> css=.modal-body").split())
         if not confirm:
             self._dismiss_confirmation()
             return {"record_id": record_id, "confirmed": False, "question": question}
@@ -254,7 +271,7 @@ class OdooWebRecordActionKeywords:
     def archive_odoo_web_record(self, confirm: bool = True) -> dict:
         """Archive the record of the form shown through the Archive entry of its Actions menu.
 
-        The entry is told by its icon where the menu shows icons (Odoo 19),
+        The entry is told by its icon where the menu shows icons (Odoo 19 and 20),
         else by the position the code of Odoo gives it, the menu showing
         exactly the entries that code gives (Odoo 16); never by its label.
         Odoo asks a question first: it is accepted, which needs a web session
@@ -265,10 +282,12 @@ class OdooWebRecordActionKeywords:
         question is refused instead: nothing is written nor journaled.
 
         Refused before any click: no form, a new record, a form that is not
-        saved (Odoo would save it first), a question still open, a menu
-        without the entry (a model without ``active``, a record already
-        archived). Returns ``record_id``, ``confirmed`` and ``question``, the
-        text Odoo asked (translated: read it, never assert it).
+        saved (Odoo would save it first), a question still open. Refused with
+        the menu opened, then closed again: a menu without the entry (a model
+        without ``active``, a record already archived). Returns
+        ``record_id``, ``confirmed`` and ``question``, the
+        whole text Odoo asked, on one line (translated: read it, never assert
+        it).
 
         Example:
         | ${archived}=    `Archive Odoo Web Record`
@@ -303,7 +322,8 @@ class OdooWebRecordActionKeywords:
 
         Found as `Archive Odoo Web Record` finds its entry. Odoo asks a
         question first: it is accepted, journaled as a ``call`` of ``unlink``
-        (``done`` once Odoo no longer shows the record, ``failed`` with
+        (on every series, although the form of Odoo 20 calls ``web_unlink``;
+        ``done`` once Odoo no longer shows the record, ``failed`` with
         Odoo's message and ``error_class`` when Odoo refuses, the message it
         showed then closed and the form left shown, ``unknown`` without an
         answer). Odoo then shows the next record of the pager, or the view

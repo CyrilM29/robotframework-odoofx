@@ -58,8 +58,8 @@ class OdooSessionContextKeywords:
 
         Refused before anything changes: a ``lang`` that is neither ``en_US``
         (the source language) nor an active language of the database (Odoo 16
-        would read the source language without a word, Odoo 19 refuses it on
-        the first translated field), a ``tz`` that is not one of the server's
+        would read the source language without a word, Odoo 19 and 20 refuse it
+        on the first translated field), a ``tz`` that is not one of the server's
         time zones (the selection of the ``tz`` field of ``res.partner``: Odoo
         reads an unknown one as UTC without a word), and ``allowed_company_ids``
         naming a company the user does not have, or empty (Odoo would read it as

@@ -18,6 +18,7 @@ import json
 from typing import Any, Optional
 from xml.etree import ElementTree
 
+from robot.api import logger
 from robot.api.deco import keyword
 
 from . import web_client as wc
@@ -197,6 +198,15 @@ def field_search_domain(field: dict, text: str, record: Optional[dict] = None, c
     return [[field["name"], field["operator"] or default, value]]
 
 
+def searches_the_record(field: dict, text: str, record: dict) -> bool:
+    """Whether the domain sent for the proposal of ``record`` depends on its id.
+
+    A ``filter_domain`` that reads ``self`` only carries the name shown (the client of the quotations on
+    Odoo 20): the search then finds every record whose name matches, not the one chosen."""
+    another = {**record, "id": -1}
+    return field_search_domain(field, text, record) != field_search_domain(field, text, another)
+
+
 def _as_lists(domain: Any) -> Any:
     return [_as_lists(item) for item in domain] if isinstance(domain, (list, tuple)) else domain
 
@@ -268,7 +278,8 @@ class OdooWebSearchKeywords:
         self._browser("Wait For Elements State", f"css={PROPOSALS} >> nth=0", "detached")
 
     @keyword("Search Odoo Web View")
-    def search_odoo_web_view(self, field: str, text: str, record_id: Optional[int] = None) -> dict:
+    def search_odoo_web_view(self, field: str, text: str, record_id: Optional[int] = None,
+                             by_id_only: bool = False) -> dict:
         """Search ``text`` on the field ``field`` of the list shown, through its search bar; return the result.
 
         ``field`` is the technical name of a field of the action's search
@@ -280,17 +291,26 @@ class OdooWebSearchKeywords:
         the keyword fails, naming both, when they differ. With ``record_id``
         (a many2one field), the proposals of the field are unfolded and the
         record of that id is chosen, found in the answer of Odoo's
-        ``name_search``; the client then searches that record (``child_of``
-        or ``=`` its id, per the field's operator).
+        ``name_search``. The client then searches that record (``child_of``
+        or ``=`` its id, per the field's operator), unless the search view
+        gives the field a ``filter_domain`` that reads the name shown only
+        (the client of the quotations on Odoo 20): the list then also shows
+        what belongs to every other record whose name matches, a homonym
+        first of all, and a warning says so. ``by_id_only=${TRUE}`` refuses
+        that search instead, before anything is typed: use it whenever the
+        next step acts on what the list shows.
 
         Waits for the answer of the client's search and for the list to show
         its rows, and returns ``total`` (the count Odoo answered), ``domain``
-        (the domain sent) and ``facets`` (the facets shown). Writes nothing.
+        (the domain sent), ``facets`` (the facets shown) and ``record_id``,
+        the id the client searched, ``None`` when it searched a text or a
+        name. Writes nothing.
 
         Refused before anything is typed: a view that is not a list, a field
         absent or invisible in the search view, a field whose proposals
         depend on the text (a number, a date, a selection) or one placed after
-        such a field, a search bar already holding text. Refused once typed,
+        such a field, a search bar already holding text, ``by_id_only``
+        without ``record_id`` or on a field searched by name. Refused once typed,
         the text cleared: the proposals shown differ from those the arch
         gives, a record not proposed.
 
@@ -299,7 +319,12 @@ class OdooWebSearchKeywords:
         | ${result}=    `Search Odoo Web View`    name    ${marker}
         | Should Be Equal As Integers    ${result}[total]    2
         | Should Be Equal As Integers    ${result}[facets]    1
+        | `Remove Odoo Web Search Facet`    1
+        | ${chosen}=    `Search Odoo Web View`    parent_id    ${marker} A    record_id=${contact_id}    by_id_only=${TRUE}
+        | Should Be Equal As Integers    ${chosen}[record_id]    ${contact_id}
         """
+        if by_id_only and record_id is None:
+            raise OdooRpcError("by_id_only needs record_id, the record to search: nothing typed")
         items = self._search_view()
         position = proposal_position(items["fields"], items["types"], field)
         if items["types"].get(field) == "properties":
@@ -309,6 +334,11 @@ class OdooWebSearchKeywords:
         if self._browser("Get Property", SEARCH_INPUT, "value"):
             raise OdooRpcError("The search bar already holds text: nothing typed")
         definition = next(item for item in items["fields"] if item["name"] == field)
+        if by_id_only and not searches_the_record(definition, str(text),
+                                                  {"id": int(record_id), "display_name": str(text)}):
+            raise OdooRpcError(f"The search view searches {field} by its name, not by the id {record_id}: the list "
+                               "would also show what belongs to any other record of a matching name; nothing typed. "
+                               "Search another field, or drop by_id_only to accept the name")
         self._browser("Fill Text", SEARCH_INPUT, str(text))
         self._browser("Wait For Elements State", f"css={FIELD_PROPOSALS} >> nth=0", "visible")
         shown = self._browser("Get Element Count", FIELD_PROPOSALS)
@@ -327,7 +357,12 @@ class OdooWebSearchKeywords:
         expected = field_search_domain(definition, str(text), record)
         promise = self._browser("Promise To", "Wait For Response", SEARCH_RESPONSE)
         self._browser("Click", f"{target} >> css=a:not(.o_expand)")
-        return self._settle_search(promise, expected, f"field {field}")
+        result = self._settle_search(promise, expected, f"field {field}")
+        by_id = record is not None and searches_the_record(definition, str(text), record)
+        if record is not None and not by_id:
+            logger.warn(f"The search view searches {field} by the name {record['display_name']!r}, not by the id "
+                        f"{record['id']}: the list also shows what belongs to any other record of a matching name")
+        return {**result, "record_id": record["id"] if by_id else None}
 
     def _unfold_record(self, proposal: str, field: str, record_id: int) -> dict:
         unfold = f"{proposal} >> css=a.o_expand"
@@ -367,9 +402,9 @@ class OdooWebSearchKeywords:
 
         Refused before any click: a view that is not a list, a filter absent,
         invisible or of dates, a domain the library cannot evaluate (one that
-        calls a function), a filter already applied (remove its facet with
-        `Remove Odoo Web Search Facet`), a menu that shows another count of
-        filters.
+        calls a function). Refused with the menu opened, then closed again: a
+        filter already applied (remove its facet with `Remove Odoo Web Search
+        Facet`), a menu that shows another count of filters.
 
         Example:
         | `Switch Odoo Web View`    list

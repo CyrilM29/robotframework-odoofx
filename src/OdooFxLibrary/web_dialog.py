@@ -16,6 +16,7 @@ from typing import Any, Optional
 
 from robot.api.deco import keyword
 
+from . import web_chatter_dom as wd
 from . import web_client as wc
 from .rpc import OdooRpcError, compact
 from .web_buttons import _error_of, error_class_of
@@ -45,7 +46,7 @@ class OdooWebDialogKeywords:
         return widget
 
     def _forget_dialog(self) -> None:
-        self._dialog_model, self._dialog_filled = None, set()
+        self._dialog_model, self._dialog_filled, self._chatter_dialog = None, set(), None
 
     def _close_dialog_messages(self) -> None:
         """Close the messages Odoo shows over the dialog (a refusal), the newest first; none writes."""
@@ -79,6 +80,10 @@ class OdooWebDialogKeywords:
         | `Close Odoo Web Dialog`
         """
         model = self._require_dialog()
+        if self._chatter_dialog and field not in wd.ACTIVITY_DIALOG_FIELDS:
+            raise OdooRpcError(f"Field {field} of the activity dialog of a chatter is not filled here: only "
+                               f"{', '.join(sorted(wd.ACTIVITY_DIALOG_FIELDS))} (an activity for another user "
+                               "notifies him by mail)")
         widget = self._single_dialog_widget(field)
         self._dialog_filled.add(field)
         self._fill_widget(widget, model, field, value)
@@ -98,6 +103,69 @@ class OdooWebDialogKeywords:
         """
         model = self._require_dialog()
         return self._read_widget(self._single_dialog_widget(field), field, model)
+
+    @keyword("Odoo Web Message Box Is Shown")
+    def odoo_web_message_box_is_shown(self) -> bool:
+        """``True`` when Odoo shows a message box, a dialog without a form (the access error of a link, the refusal
+        of a wizard, a question), ``False`` otherwise.
+
+        Example on Odoo 16:
+        | ${opened}=    `Open Odoo Web Record Link`    stock.picking    ${other_company_transfer_id}
+        | ${shown}=    `Odoo Web Message Box Is Shown`
+        | Should Be True    ${shown}
+
+        Example on Odoo 19, as an account of one company that opens the link of a company it does not have:
+        | ${opened}=    `Open Odoo Web Record Link`    stock.warehouse    ${other_company_warehouse_id}
+        | ${shown}=    `Odoo Web Message Box Is Shown`
+        | Should Be True    ${shown}
+        """
+        return bool(self._browser("Get Element Count", wc.DIALOG_MESSAGE))
+
+    @keyword("Get Odoo Web Message Box")
+    def get_odoo_web_message_box(self) -> dict:
+        """The newest message box shown, as ``title`` and ``message`` (what Odoo wrote, in the language of the user:
+        read it for a log, never assert it; it may carry the display name of the account). Refused when none is shown.
+
+        Example on Odoo 16:
+        | ${opened}=    `Open Odoo Web Record Link`    stock.picking    ${other_company_transfer_id}
+        | ${box}=    `Get Odoo Web Message Box`
+        | Log    ${box}[title]: ${box}[message]
+
+        Example on Odoo 19, as an account of one company that opens the link of a company it does not have:
+        | ${opened}=    `Open Odoo Web Record Link`    stock.warehouse    ${other_company_warehouse_id}
+        | ${box}=    `Get Odoo Web Message Box`
+        | Log    ${box}[title]
+        """
+        if not self.odoo_web_message_box_is_shown():
+            raise OdooRpcError("No message box is shown")
+        texts = {}
+        for part, selector in (("title", ".modal-title"), ("message", ".modal-body")):
+            where = f"css={wc.DIALOG_MESSAGE} {selector} >> nth=-1"
+            texts[part] = self._browser("Get Text", where) if self._browser("Get Element Count", where) else ""
+        return texts
+
+    @keyword("Close Odoo Web Message Box")
+    def close_odoo_web_message_box(self) -> None:
+        """Close the newest message box shown by its close cross, without writing anything; waits until it is gone.
+        Refused when none is shown. A page the box was shown over keeps showing no view.
+
+        Example on Odoo 16:
+        | ${opened}=    `Open Odoo Web Record Link`    stock.picking    ${other_company_transfer_id}
+        | `Close Odoo Web Message Box`
+        | ${shown}=    `Odoo Web Message Box Is Shown`
+        | Should Not Be True    ${shown}
+
+        Example on Odoo 19, as an account of one company that opens the link of a company it does not have:
+        | ${opened}=    `Open Odoo Web Record Link`    stock.warehouse    ${other_company_warehouse_id}
+        | `Close Odoo Web Message Box`
+        | ${shown}=    `Odoo Web Message Box Is Shown`
+        | Should Not Be True    ${shown}
+        """
+        shown = self._browser("Get Element Count", wc.DIALOG_MESSAGE)
+        if not shown:
+            raise OdooRpcError("No message box is shown")
+        self._browser("Click", f"css={wc.DIALOG_MESSAGE_CLOSE} >> nth=-1")
+        self._browser("Wait For Condition", "Element Count", f"css={wc.DIALOG_MESSAGE}", "==", shown - 1)
 
     @keyword("Close Odoo Web Dialog")
     def close_odoo_web_dialog(self) -> None:
@@ -148,6 +216,9 @@ class OdooWebDialogKeywords:
         | Should Be Equal    ${shown}[model]    account.move
         """
         model = self._require_dialog()
+        if self._chatter_dialog and not self._pressing_chatter_dialog:
+            raise OdooRpcError("The activity dialog of a chatter is scheduled by Schedule Odoo Web Chatter "
+                               "Activity, which checks its assignee first")
         button = f"css={wc.dialog_button(name, button_id)} >> visible=true"
         shown = self._browser("Get Element Count", button)
         if shown != 1:
